@@ -34,8 +34,14 @@ def _get_test_db_url() -> str:
 def _reset_test_db(db_url: str) -> None:
     with psycopg.connect(db_url) as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT pg_catalog.current_database()")
+            (database_name,) = cur.fetchone()
+            if database_name != "commerce_test":
+                raise RuntimeError(
+                    f"Refusing to reset database {database_name!r}. "
+                    "TEST_DATABASE_URL must connect to 'commerce_test'."
+                )
             cur.execute("DROP SCHEMA IF EXISTS mart, stg, raw, ops CASCADE;")
-        conn.commit()
 
 
 class _ApiServerContext:

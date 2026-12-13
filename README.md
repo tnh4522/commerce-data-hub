@@ -69,10 +69,45 @@ Lệnh trên sẽ thất bại, ghi lỗi vào `ops.quarantine`, đánh dấu `o
 
 ## Chạy bộ kiểm thử (Unit + Integration DB)
 
-Chạy toàn bộ unit tests và database acceptance suite trên `commerce_test`:
+[Workflow GitHub Actions](.github/workflows/tests.yml) chạy hai job độc lập cho mỗi pull request. Job unit dùng Python 3.12. Job tích hợp dựng PostgreSQL 17 mới, kiểm tra đường từ chối reset và chạy toàn bộ vòng đời đồng bộ trên fixture ba đơn. Lỗi kết nối làm job tích hợp thất bại.
+
+**Database dành cho test.** Bài lifecycle đọc `current_database()` ngay trên kết nối sắp reset. Nếu tên chính xác là `commerce_test`, bài test xóa bốn schema `mart`, `stg`, `raw`, `ops` rồi dựng lại chúng. Hãy dùng một `commerce_test` dành riêng cho kiểm thử. Trong CI, tài khoản `commerce_ci` có quyền tạo schema trong `commerce_test` và chỉ được đọc bảng đánh dấu trong database thử thứ hai, `commerce_reset_probe`.
+
+### Chạy hai job tương đương CI trên máy cá nhân
+
+Từ thư mục gốc, dùng Python 3.12 để cài dependency và chạy unit test.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m unittest -v tests.test_core tests.test_generate tests.test_http_client
+```
+
+Để chạy cả bài bảo vệ reset và bài lifecycle, mở một phiên PowerShell ở thư mục gốc. Tạo PostgreSQL 17 dùng một lần trên cổng local 55432.
+
+```powershell
+docker run --rm --detach --name commerce-pr-db -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=local-bootstrap postgres:17
+docker exec commerce-pr-db pg_isready -h 127.0.0.1 -U postgres -d postgres
+```
+
+Khi `pg_isready` trả `accepting connections`, chạy cùng [script khởi tạo](tests/ci_databases.sql) và hai module test như CI. Script dùng một lần trên cluster mới.
+
+```powershell
+docker cp tests/ci_databases.sql commerce-pr-db:/tmp/ci_databases.sql
+docker exec commerce-pr-db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/ci_databases.sql
+$env:TEST_DATABASE_URL = 'postgresql://commerce_ci:ci-test@127.0.0.1:55432/commerce_test'
+python -m unittest -v tests.check_reset_guard tests.test_integration_db
+```
+
+Kiểm tra cả hai bài báo `ok`, sau đó dừng container dùng một lần và đóng phiên PowerShell.
+
+```powershell
+docker stop commerce-pr-db
+```
+
+Với môi trường Compose của dự án đã khởi tạo ở phần chạy nhanh, có thể chạy unit test và bài lifecycle bằng lệnh sau. Bài kiểm tra riêng cho `commerce_reset_probe` dùng quy trình CI ở trên.
 
 ```bash
-docker compose run --rm pipeline python -m unittest discover -s tests -v
+docker compose run --rm --build pipeline python -m unittest discover -s tests -v
 ```
 
 ## Thiết lập Dashboard trên Metabase
