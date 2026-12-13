@@ -6,6 +6,7 @@ import csv
 import json
 import unittest
 from decimal import Decimal
+from itertools import permutations
 from pathlib import Path
 
 from commerce_hub.core import (
@@ -15,6 +16,7 @@ from commerce_hub.core import (
     normalize_order,
     normalize_refund,
     select_latest_orders,
+    select_latest_refunds,
 )
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
@@ -123,8 +125,21 @@ class CoreContractTests(unittest.TestCase):
     def test_version_conflict_detected(self) -> None:
         raw = json.loads((SCENARIOS_DIR / "version_conflict_orders.json").read_text(encoding="utf-8"))
         orders = [normalize_order(o) for o in raw]
-        with self.assertRaises(VersionConflictError):
-            select_latest_orders(orders)
+        orders.append(normalize_order(dict(raw[0], updated_at="2026-10-05T00:00:00Z")))
+        for batch in permutations(orders):
+            with self.assertRaises(VersionConflictError):
+                select_latest_orders(list(batch))
+
+    def test_conflicting_refunds_are_rejected_in_every_order(self) -> None:
+        with (FIXTURES_DIR / "three_orders_refunds.csv").open(encoding="utf-8") as fh:
+            row = next(csv.DictReader(fh))
+        original = normalize_refund(row)
+        conflict = normalize_refund(dict(row, amount_cents="500"))
+        newer = normalize_refund(dict(row, updated_at="2026-10-05T00:00:00Z"))
+        for batch in permutations([original, conflict, newer]):
+            with self.assertRaises(VersionConflictError):
+                select_latest_refunds(list(batch))
+        self.assertEqual(select_latest_refunds([newer, original, original]), {newer.refund_id: newer})
 
     def test_over_refund_rejected(self) -> None:
         raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))

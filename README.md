@@ -67,6 +67,14 @@ docker compose run --rm pipeline python -m commerce_hub sync --refunds-csv /app/
 
 Lệnh trên sẽ thất bại, ghi lỗi vào `ops.quarantine`, đánh dấu `ops.pipeline_runs` là `failed`, và giữ nguyên `ops.checkpoints` cũng như dữ liệu đã công bố trước đó.
 
+### 6. Khôi phục sau khi đồng bộ gặp lỗi
+
+Mock API đọc `data/orders.json` một lần khi khởi động. Nếu thiếu tệp lúc khởi động, cả `/health` và `/orders` trả HTTP 503. Sau khi khôi phục hoặc thay snapshot, chạy `docker compose restart mock-api`. Dùng `sync --full` nếu cần đọc lại các đơn cũ hơn cửa sổ 48 giờ.
+
+Mỗi lần đồng bộ đọc lại `refunds.csv`. Tệp cần có đủ tám cột như [CSV mẫu](fixtures/three_orders_refunds.csv), mỗi cột xuất hiện đúng một lần. Tệp chỉ có tiêu đề hợp lệ và snapshot đơn hàng `[]` đều được chấp nhận. Nếu thiếu CSV hoặc sai cấu trúc, hãy sửa nguồn rồi chạy lại `sync`.
+
+Chỉ một lượt đồng bộ được giữ khóa ghi từ trước khi khởi tạo schema đến khi đóng kết nối. Khi gặp lỗi, tra `ops.pipeline_runs` và `ops.quarantine` theo `run_id` để xem giai đoạn, mã lỗi và bản ghi liên quan. Các phiên bản raw đã lưu giữ nguyên `first_seen_run_id`. Staging và checkpoint chỉ thay đổi khi công bố thành công. Nếu tiến trình bị ngắt, lượt kế tiếp sau khi lấy được khóa sẽ đánh dấu lượt còn `running` là `failed` với mã `INTERRUPTED`.
+
 ## Chạy bộ kiểm thử (Unit + Integration DB)
 
 [Workflow GitHub Actions](.github/workflows/tests.yml) chạy hai job độc lập cho mỗi pull request. Job unit dùng Python 3.12. Job tích hợp dựng PostgreSQL 17 mới, kiểm tra đường từ chối reset và chạy toàn bộ vòng đời đồng bộ trên fixture ba đơn. Lỗi kết nối làm job tích hợp thất bại.
@@ -98,7 +106,7 @@ $env:TEST_DATABASE_URL = 'postgresql://commerce_ci:ci-test@127.0.0.1:55432/comme
 python -m unittest -v tests.check_reset_guard tests.test_integration_db
 ```
 
-Kiểm tra cả hai bài báo `ok`, sau đó dừng container dùng một lần và đóng phiên PowerShell.
+Kiểm tra tất cả các bài báo `ok`, sau đó dừng container dùng một lần và đóng phiên PowerShell.
 
 ```powershell
 docker stop commerce-pr-db

@@ -46,9 +46,9 @@ class OrdersSnapshotStore:
 
     @classmethod
     def from_file(cls, path: Path) -> "OrdersSnapshotStore":
-        if not path.exists():
-            return cls([])
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("Orders snapshot must be a JSON array")
         return cls(data)
 
     @property
@@ -93,7 +93,7 @@ class OrdersSnapshotStore:
         return matched, next_cursor
 
 
-def make_handler(store: OrdersSnapshotStore) -> type[BaseHTTPRequestHandler]:
+def make_handler(store: OrdersSnapshotStore | None) -> type[BaseHTTPRequestHandler]:
     class MockOrdersHandler(BaseHTTPRequestHandler):
         server_version = "CommerceMockAPI/0.1"
 
@@ -113,12 +113,14 @@ def make_handler(store: OrdersSnapshotStore) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if parsed.path not in {"/health", "/orders"}:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            if store is None:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Missing orders.json; restart after restoring it"})
+                return
             if parsed.path == "/health":
                 self._send_json(HTTPStatus.OK, {"status": "ok", "orders": store.count})
-                return
-
-            if parsed.path != "/orders":
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
 
             params = parse_qs(parsed.query)
@@ -146,7 +148,10 @@ def make_handler(store: OrdersSnapshotStore) -> type[BaseHTTPRequestHandler]:
 
 
 def create_server(host: str, port: int, orders_path: Path) -> ThreadingHTTPServer:
-    store = OrdersSnapshotStore.from_file(orders_path)
+    try:
+        store = OrdersSnapshotStore.from_file(orders_path)
+    except FileNotFoundError:
+        store = None
     handler = make_handler(store)
     return ThreadingHTTPServer((host, port), handler)
 

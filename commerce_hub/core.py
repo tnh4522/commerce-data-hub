@@ -16,6 +16,16 @@ VALID_CHANNELS = frozenset({"web", "marketplace"})
 VALID_ORDER_STATUSES = frozenset({"paid", "pending", "cancelled"})
 VALID_REFUND_STATUSES = frozenset({"succeeded", "pending", "failed"})
 VALID_CURRENCIES = frozenset({"USD"})
+REFUND_CSV_FIELDS = [
+    "refund_id",
+    "order_id",
+    "item_id",
+    "currency",
+    "status",
+    "amount_cents",
+    "refunded_at",
+    "updated_at",
+]
 
 
 class ValidationError(ValueError):
@@ -397,42 +407,45 @@ def normalize_refund(raw: dict[str, Any]) -> NormalizedRefund:
     )
 
 
-def select_latest_orders(records: list[NormalizedOrder]) -> dict[str, NormalizedOrder]:
-    """Select the latest version per order_id, detecting same-timestamp payload conflicts."""
-    latest: dict[str, NormalizedOrder] = {}
-    for rec in records:
-        existing = latest.get(rec.order_id)
-        if existing is None:
-            latest[rec.order_id] = rec
-            continue
-        if rec.updated_at > existing.updated_at:
-            latest[rec.order_id] = rec
-        elif rec.updated_at == existing.updated_at and rec.payload_hash != existing.payload_hash:
+def _select_latest[T: (NormalizedOrder, NormalizedRefund)](records: list[T]) -> dict[str, T]:
+    """Check every version, even when a newer one appeared earlier in the batch."""
+    seen: dict[tuple[str, datetime], str] = {}
+    latest: dict[str, T] = {}
+    for record in records:
+        if isinstance(record, NormalizedOrder):
+            entity_type, entity_id = "order", record.order_id
+        else:
+            entity_type, entity_id = "refund", record.refund_id
+        key = (entity_id, record.updated_at)
+        if seen.setdefault(key, record.payload_hash) != record.payload_hash:
             raise VersionConflictError(
-                f"Version conflict on order {rec.order_id} at {rec.updated_at.isoformat()}",
-                entity_type="order",
-                entity_id=rec.order_id,
+                f"Version conflict on {entity_type} {entity_id} at {record.updated_at.isoformat()}",
+                entity_type=entity_type,
+                entity_id=entity_id,
             )
+        if entity_id not in latest or record.updated_at > latest[entity_id].updated_at:
+            latest[entity_id] = record
+    return latest
+
+
+def select_latest_orders(records: list[NormalizedOrder]) -> dict[str, NormalizedOrder]:
+    latest = _select_latest(records)
+    # Check previous snapshots too, even when the latest order dropped a line.
+    owners: dict[str, str] = {}
+    for order in records:
+        for item in order.items:
+            owner = owners.setdefault(item.item_id, order.order_id)
+            if owner != order.order_id:
+                raise ValidationError(
+                    f"Item {item.item_id} belongs to both {owner} and {order.order_id}",
+                    entity_type="order_item",
+                    entity_id=item.item_id,
+                )
     return latest
 
 
 def select_latest_refunds(records: list[NormalizedRefund]) -> dict[str, NormalizedRefund]:
-    """Select the latest version per refund_id, detecting same-timestamp payload conflicts."""
-    latest: dict[str, NormalizedRefund] = {}
-    for rec in records:
-        existing = latest.get(rec.refund_id)
-        if existing is None:
-            latest[rec.refund_id] = rec
-            continue
-        if rec.updated_at > existing.updated_at:
-            latest[rec.refund_id] = rec
-        elif rec.updated_at == existing.updated_at and rec.payload_hash != existing.payload_hash:
-            raise VersionConflictError(
-                f"Version conflict on refund {rec.refund_id} at {rec.updated_at.isoformat()}",
-                entity_type="refund",
-                entity_id=rec.refund_id,
-            )
-    return latest
+    return _select_latest(records)
 
 
 def validate_refunds_against_orders(
