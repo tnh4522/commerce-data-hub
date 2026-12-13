@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -15,22 +13,22 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from commerce_hub.core import (
-    REFUND_CSV_FIELDS,
     NormalizedOrder,
     NormalizedOrderItem,
     NormalizedRefund,
     ValidationError,
     VersionConflictError,
     canonical_payload_hash,
-    compute_reference_metrics,
     normalize_order,
     normalize_refund,
     parse_utc_timestamp,
+    read_refunds_csv,
     select_latest_orders,
     select_latest_refunds,
     validate_refunds_against_orders,
 )
 from commerce_hub.http_client import OrdersApiClient
+from commerce_hub.reconciliation import reconcile
 
 ADVISORY_LOCK_ID = 724001
 EPOCH_UTC = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -71,17 +69,6 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
         cur.execute(schema_sql)
         cur.execute(marts_sql)
     conn.commit()
-
-
-def _read_refunds_csv(csv_path: Path) -> list[dict[str, Any]]:
-    with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
-        reader = csv.DictReader(fh, strict=True)
-        if sorted(reader.fieldnames or []) != sorted(REFUND_CSV_FIELDS):
-            raise ValueError(f"Invalid refunds CSV header. Expected {', '.join(REFUND_CSV_FIELDS)}")
-        rows = list(reader)
-        if any(None in row or None in row.values() for row in rows):
-            raise ValueError("Refund CSV row does not match header")
-        return rows
 
 
 def _record_quarantine_and_fail(
@@ -308,7 +295,7 @@ def run_sync(
         try:
             client = OrdersApiClient(api_base_url)
             raw_orders = client.fetch_orders(lower=lower, upper=upper)
-            raw_refunds = _read_refunds_csv(csv_path)
+            raw_refunds = read_refunds_csv(csv_path)
 
             stage = "raw"
             new_raw_versions = _store_raw_versions(conn, "order", raw_orders, run_id, upper)
@@ -539,11 +526,24 @@ def run_check(
     *,
     data_dir: Path | None = None,
     sql_dir: Path = SQL_DIR,
+    acceptance: bool = False,
 ) -> dict[str, Any]:
-    """Run 14 SQL quality checks and optionally reconcile against manifest.json & reference metrics."""
+    """Check one committed publication. With no data directory, run SQL checks only."""
     quality_sql = (sql_dir / "003_quality_checks.sql").read_text(encoding="utf-8")
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur.execute(
+                """
+                SELECT c.run_id, c.last_successful_upper AS window_upper
+                FROM ops.checkpoints c
+                JOIN ops.pipeline_runs r ON r.run_id = c.run_id
+                WHERE c.source_name = %s AND r.status = 'success' AND r.window_upper = c.last_successful_upper
+                """,
+                (SOURCE_NAME,),
+            )
+            publication = cur.fetchone()
+            upper = publication["window_upper"] if publication else None
             cur.execute(quality_sql)
             checks = cur.fetchall()
 
@@ -564,47 +564,23 @@ def run_check(
             )
             db_totals = dict(cur.fetchone())
 
+            sections = reconcile(cur, data_dir, upper, db_totals, acceptance=acceptance)
+
     failed_checks = [c for c in checks if not c["passed"]]
-    reconciliation_errors: list[str] = []
-
-    if data_dir is not None:
-        manifest_path = data_dir / "manifest.json"
-        if manifest_path.exists():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            comparisons = [
-                ("total_orders", manifest.get("order_count"), db_totals["total_orders"]),
-                ("paid_orders", manifest.get("paid_order_count"), db_totals["paid_orders"]),
-                ("refunded_orders", manifest.get("refunded_order_count"), db_totals["refunded_orders"]),
-                ("total_merchandise_cents", manifest.get("total_merchandise_cents"), db_totals["total_merchandise_cents"]),
-                ("total_shipping_cents", manifest.get("total_shipping_cents"), db_totals["total_shipping_cents"]),
-                ("total_tax_cents", manifest.get("total_tax_cents"), db_totals["total_tax_cents"]),
-                ("total_order_cents", manifest.get("total_order_cents"), db_totals["total_order_cents"]),
-                (
-                    "total_succeeded_refund_cents",
-                    manifest.get("total_succeeded_refund_cents"),
-                    db_totals["total_succeeded_refund_cents"],
-                ),
-                ("net_sales_cents", manifest.get("net_sales_cents"), db_totals["net_sales_cents"]),
-            ]
-            for label, expected, actual in comparisons:
-                if expected is not None and int(expected) != int(actual):
-                    reconciliation_errors.append(f"{label}: manifest={expected} != db={actual}")
-
-        orders_path = data_dir / "orders.json"
-        refunds_path = data_dir / "refunds.csv"
-        if orders_path.exists() and refunds_path.exists():
-            raw_orders = json.loads(orders_path.read_text(encoding="utf-8"))
-            raw_refunds = _read_refunds_csv(refunds_path)
-            ref = compute_reference_metrics(
-                [normalize_order(o) for o in raw_orders],
-                [normalize_refund(r) for r in raw_refunds],
-            )
-            for key, expected_val in ref["totals"].items():
-                if int(expected_val) != int(db_totals[key]):
-                    reconciliation_errors.append(f"ref.{key}: python={expected_val} != db={db_totals[key]}")
+    reconciliation_errors = []
+    coverage = {"SQL": "FAIL" if failed_checks else "PASS"}
+    for name, errors in sections.items():
+        if errors is None:
+            coverage[name] = "SKIP"
+        else:
+            coverage[name] = "FAIL" if errors else "PASS"
+            reconciliation_errors.extend(f"{name}: {error}" for error in errors)
 
     return {
-        "passed": len(failed_checks) == 0 and len(reconciliation_errors) == 0,
+        "passed": not failed_checks and not reconciliation_errors,
+        "run_id": publication["run_id"] if publication else None,
+        "window_upper": _ensure_utc(upper).isoformat() if upper else None,
+        "coverage": coverage,
         "checks": checks,
         "failed_checks": failed_checks,
         "db_totals": db_totals,

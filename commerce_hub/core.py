@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -343,6 +345,17 @@ def normalize_order(raw: dict[str, Any]) -> NormalizedOrder:
         payload_hash=canonical_payload_hash(raw),
         raw_payload=raw,
     )
+
+
+def read_refunds_csv(csv_path: Path) -> list[dict[str, Any]]:
+    with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh, strict=True)
+        if sorted(reader.fieldnames or []) != sorted(REFUND_CSV_FIELDS):
+            raise ValueError(f"Invalid refunds CSV header. Expected {', '.join(REFUND_CSV_FIELDS)}")
+        rows = list(reader)
+        if any(None in row or None in row.values() for row in rows):
+            raise ValueError("Refund CSV row does not match header")
+        return rows
 
 
 def normalize_refund(raw: dict[str, Any]) -> NormalizedRefund:
