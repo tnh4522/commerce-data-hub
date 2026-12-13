@@ -1,0 +1,118 @@
+"""CLI entrypoint for commerce_hub."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from commerce_hub.generate import append_late_refunds, generate_dataset
+from commerce_hub.mock_api import serve_forever
+
+
+def _default_db_url() -> str:
+    return os.environ.get("DATABASE_URL", "postgresql://hub_admin:hub_admin_password@localhost:5432/commerce")
+
+
+def _default_api_url() -> str:
+    return os.environ.get("API_BASE_URL", "http://localhost:8080")
+
+
+def _default_data_dir() -> Path:
+    return Path(os.environ.get("DATA_DIR", "data"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="commerce_hub", description="Commerce Data Hub CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_gen = sub.add_parser("generate", help="Generate synthetic orders.json, refunds.csv, and manifest.json")
+    p_gen.add_argument("--data-dir", type=Path, default=_default_data_dir())
+    p_gen.add_argument("--orders", type=int, default=10_000)
+    p_gen.add_argument("--seed", type=int, default=20261213)
+
+    p_late = sub.add_parser("add-late-refunds", help="Append late-arriving refunds to refunds.csv")
+    p_late.add_argument("--data-dir", type=Path, default=_default_data_dir())
+    p_late.add_argument("--count", type=int, default=5)
+    p_late.add_argument("--seed", type=int, default=9999)
+
+    p_api = sub.add_parser("serve-api", help="Run the mock Orders API server")
+    p_api.add_argument("--host", default="0.0.0.0")
+    p_api.add_argument("--port", type=int, default=8080)
+    p_api.add_argument("--data-dir", type=Path, default=_default_data_dir())
+
+    p_sync = sub.add_parser("sync", help="Run the ETL pipeline sync")
+    p_sync.add_argument("--full", action="store_true", help="Ignore checkpoint and extract from epoch")
+    p_sync.add_argument("--database-url", default=_default_db_url())
+    p_sync.add_argument("--api-url", default=_default_api_url())
+    p_sync.add_argument("--data-dir", type=Path, default=_default_data_dir())
+    p_sync.add_argument("--refunds-csv", type=Path, default=None)
+
+    p_check = sub.add_parser("check", help="Run 14 SQL quality checks and reconcile against manifest")
+    p_check.add_argument("--database-url", default=_default_db_url())
+    p_check.add_argument("--data-dir", type=Path, default=_default_data_dir())
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "generate":
+        manifest = generate_dataset(args.data_dir, num_orders=args.orders, seed=args.seed)
+        print(json.dumps(manifest, indent=2))
+        return 0
+
+    if args.command == "add-late-refunds":
+        added = append_late_refunds(args.data_dir, count=args.count, seed=args.seed)
+        print(f"Appended {len(added)} late refunds to {args.data_dir / 'refunds.csv'}")
+        return 0
+
+    if args.command == "serve-api":
+        serve_forever(args.host, args.port, args.data_dir)
+        return 0
+
+    if args.command == "sync":
+        from commerce_hub.pipeline import PipelineFailureError, run_sync
+
+        try:
+            res = run_sync(
+                args.database_url,
+                args.api_url,
+                args.data_dir,
+                full=args.full,
+                refunds_csv_path=args.refunds_csv,
+            )
+            print(
+                f"Sync run_id={res.run_id} status={res.status} "
+                f"fetched(orders={res.orders_fetched}, refunds={res.refunds_fetched}) "
+                f"new_raw={res.new_raw_versions} "
+                f"published(orders={res.orders_published}, refunds={res.refunds_published})"
+            )
+            return 0
+        except PipelineFailureError as exc:
+            print(f"Sync FAILED: {exc}", file=sys.stderr)
+            return 1
+
+    if args.command == "check":
+        from commerce_hub.pipeline import run_check
+
+        report = run_check(args.database_url, data_dir=args.data_dir)
+        for c in report["checks"]:
+            mark = "PASS" if c["passed"] else "FAIL"
+            print(f"[{mark}] {c['check_name']} (failed_count={c['failed_count']})")
+        if report["reconciliation_errors"]:
+            print("Reconciliation errors:")
+            for err in report["reconciliation_errors"]:
+                print(f"  - {err}")
+        print(f"DB totals: {json.dumps(report['db_totals'])}")
+        return 0 if report["passed"] else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

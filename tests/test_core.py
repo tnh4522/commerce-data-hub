@@ -1,0 +1,158 @@
+"""Unit tests for core contracts, timezone handling, versioning, and reference KPIs."""
+
+from __future__ import annotations
+
+import csv
+import json
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+from commerce_hub.core import (
+    ValidationError,
+    VersionConflictError,
+    compute_reference_metrics,
+    normalize_order,
+    normalize_refund,
+    select_latest_orders,
+)
+
+FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
+SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
+
+
+class CoreContractTests(unittest.TestCase):
+    def test_three_order_hand_check_fixture(self) -> None:
+        raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
+        with (FIXTURES_DIR / "three_orders_refunds.csv").open("r", newline="", encoding="utf-8") as fh:
+            raw_refunds = list(csv.DictReader(fh))
+
+        orders = [normalize_order(o) for o in raw_orders]
+        refunds = [normalize_refund(r) for r in raw_refunds]
+        metrics = compute_reference_metrics(orders, refunds)
+
+        totals = metrics["totals"]
+        self.assertEqual(totals["paid_orders"], 3)
+        self.assertEqual(totals["total_merchandise_cents"], 4800)
+        self.assertEqual(totals["total_succeeded_refund_cents"], 600)
+        self.assertEqual(totals["net_sales_cents"], 4200)
+        self.assertEqual(totals["total_order_cents"], 5180)
+
+        # Event-day sales in Vietnam timezone:
+        # 2026-09-30: +$18 (ORD000001), 2026-10-01: +$30 (ORD000002 $10 + ORD000003 $20), 2026-10-02: -$6
+        daily = metrics["daily_sales"]
+        self.assertEqual(daily[("2026-09-30", "web", "USD")]["event_net_sales_cents"], 1800)
+        self.assertEqual(daily[("2026-10-01", "web", "USD")]["event_net_sales_cents"], 1000)
+        self.assertEqual(daily[("2026-10-01", "marketplace", "USD")]["event_net_sales_cents"], 2000)
+        self.assertEqual(daily[("2026-10-02", "web", "USD")]["event_net_sales_cents"], -600)
+
+        # Cohort 2026-09-30: AOV pre=$18, post=$12, refund rate 100%
+        c_sep30 = metrics["cohorts"][("2026-09-30", "web", "USD")]
+        self.assertEqual(c_sep30["pre_refund_aov_cents"], Decimal("1800"))
+        self.assertEqual(c_sep30["post_refund_aov_cents"], Decimal("1200"))
+        self.assertEqual(c_sep30["refunded_order_rate"], Decimal("1"))
+
+        # Overall pre-refund AOV = $48 / 3 = $16 (1600 cents)
+        self.assertEqual(totals["total_merchandise_cents"] / totals["paid_orders"], 1600)
+
+    def test_multi_item_and_multi_refund_no_fan_out(self) -> None:
+        order = normalize_order(
+            {
+                "order_id": "ORD-MULTI",
+                "customer_id": "CUST-1",
+                "channel": "web",
+                "status": "paid",
+                "created_at": "2026-10-01T01:00:00Z",
+                "paid_at": "2026-10-01T01:05:00Z",
+                "updated_at": "2026-10-01T01:10:00Z",
+                "currency": "USD",
+                "shipping_cents": 0,
+                "tax_cents": 0,
+                "total_cents": 3000,
+                "items": [
+                    {
+                        "item_id": "ITM-1",
+                        "sku": "SKU-A",
+                        "product_name": "Item A",
+                        "quantity": 1,
+                        "unit_price_cents": 1000,
+                        "discount_cents": 0,
+                    },
+                    {
+                        "item_id": "ITM-2",
+                        "sku": "SKU-B",
+                        "product_name": "Item B",
+                        "quantity": 2,
+                        "unit_price_cents": 1000,
+                        "discount_cents": 0,
+                    },
+                ],
+            }
+        )
+        r1 = normalize_refund(
+            {
+                "refund_id": "REF-1",
+                "order_id": "ORD-MULTI",
+                "item_id": "ITM-1",
+                "currency": "USD",
+                "status": "succeeded",
+                "amount_cents": 400,
+                "refunded_at": "2026-10-02T01:00:00Z",
+                "updated_at": "2026-10-02T01:05:00Z",
+            }
+        )
+        r2 = normalize_refund(
+            {
+                "refund_id": "REF-2",
+                "order_id": "ORD-MULTI",
+                "item_id": "ITM-1",
+                "currency": "USD",
+                "status": "succeeded",
+                "amount_cents": 600,
+                "refunded_at": "2026-10-03T01:00:00Z",
+                "updated_at": "2026-10-03T01:05:00Z",
+            }
+        )
+        metrics = compute_reference_metrics([order], [r1, r2])
+        self.assertEqual(metrics["totals"]["total_merchandise_cents"], 3000)
+        self.assertEqual(metrics["totals"]["total_succeeded_refund_cents"], 1000)
+        self.assertEqual(metrics["totals"]["net_sales_cents"], 2000)
+        # Two refunds on one order still counts as 1 refunded order
+        self.assertEqual(metrics["totals"]["refunded_orders"], 1)
+
+    def test_version_conflict_detected(self) -> None:
+        raw = json.loads((SCENARIOS_DIR / "version_conflict_orders.json").read_text(encoding="utf-8"))
+        orders = [normalize_order(o) for o in raw]
+        with self.assertRaises(VersionConflictError):
+            select_latest_orders(orders)
+
+    def test_over_refund_rejected(self) -> None:
+        raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
+        with (SCENARIOS_DIR / "over_refund.csv").open("r", newline="", encoding="utf-8") as fh:
+            raw_refunds = list(csv.DictReader(fh))
+        with self.assertRaises(ValidationError):
+            compute_reference_metrics(
+                [normalize_order(o) for o in raw_orders],
+                [normalize_refund(r) for r in raw_refunds],
+            )
+
+    def test_orphan_refund_rejected(self) -> None:
+        raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
+        with (SCENARIOS_DIR / "orphan_refund.csv").open("r", newline="", encoding="utf-8") as fh:
+            raw_refunds = list(csv.DictReader(fh))
+        with self.assertRaises(ValidationError):
+            compute_reference_metrics(
+                [normalize_order(o) for o in raw_orders],
+                [normalize_refund(r) for r in raw_refunds],
+            )
+
+    def test_header_total_mismatch_rejected(self) -> None:
+        raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
+        bad = dict(raw_orders[0])
+        bad["total_cents"] = 9999
+        with self.assertRaises(ValidationError):
+            normalize_order(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

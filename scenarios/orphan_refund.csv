@@ -1,0 +1,2 @@
+refund_id,order_id,item_id,currency,status,amount_cents,refunded_at,updated_at
+REF900002,ORD999999,ITM9999999,USD,succeeded,500,2026-10-02T05:00:00Z,2026-10-02T05:05:00Z

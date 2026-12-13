@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "commerce-hub"
+version = "0.1.0"
+description = "Commerce Data Hub & Sales Dashboard ETL pipeline, SQL marts, and data quality suite"
+requires-python = ">=3.12"
+dependencies = [
+    "psycopg[binary]>=3.2.0,<4.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["commerce_hub*"]
