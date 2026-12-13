@@ -9,19 +9,26 @@ import shutil
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import psycopg
 from psycopg.rows import dict_row
 
+from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.mock_api import create_server
-from commerce_hub.pipeline import PipelineFailureError, run_check, run_sync
+from commerce_hub.pipeline import PipelineFailureError, init_schema, run_check, run_sync
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT_DIR / "fixtures"
 SCENARIOS_DIR = ROOT_DIR / "scenarios"
 DASHBOARD_DIR = ROOT_DIR / "dashboard"
+BASE_TIME = datetime(2026, 10, 5, tzinfo=timezone.utc)
+NEXT_TIME = datetime(2026, 10, 6, tzinfo=timezone.utc)
 
 
 def _get_test_db_url() -> str:
@@ -74,6 +81,169 @@ class DatabaseIntegrationTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _published_state(self) -> tuple:
+        with psycopg.connect(self.db_url) as conn:
+            return conn.execute(
+                """
+                SELECT (SELECT jsonb_agg(o ORDER BY order_id) FROM stg.orders o),
+                       (SELECT jsonb_agg(i ORDER BY item_id) FROM stg.order_items i),
+                       (SELECT jsonb_agg(r ORDER BY refund_id) FROM stg.refunds r),
+                       (SELECT jsonb_agg(c ORDER BY source_name) FROM ops.checkpoints c)
+                """
+            ).fetchone()
+
+    def _assert_failed_sync(self, api: _ApiServerContext, code: str, **options) -> None:
+        before = self._published_state()
+        with self.assertRaisesRegex(PipelineFailureError, code):
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME, **options)
+        self.assertEqual(self._published_state(), before)
+        with psycopg.connect(self.db_url) as conn:
+            latest = conn.execute(
+                """
+                SELECT r.status, r.finished_at IS NOT NULL, q.error_code
+                FROM ops.pipeline_runs r LEFT JOIN ops.quarantine q USING (run_id)
+                ORDER BY r.run_id DESC LIMIT 1
+                """
+            ).fetchone()
+            self.assertEqual(latest, ("failed", True, code))
+
+    def test_missing_and_invalid_sources_are_distinct_from_empty_sources(self) -> None:
+        orders = self.tmp_dir / "orders.json"
+        refunds = self.tmp_dir / "refunds.csv"
+        header = refunds.read_text(encoding="utf-8").splitlines()[0]
+        with _ApiServerContext(orders) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "orphan_refund.csv")
+            refunds.unlink()
+            self._assert_failed_sync(api, "EXTRACT_ERROR")
+            for invalid in ["", "order_id,refund_id", header + ",status", header + "\nshort,row"]:
+                refunds.write_text(invalid, encoding="utf-8")
+                self._assert_failed_sync(api, "EXTRACT_ERROR")
+            refunds.write_text(header + "\n", encoding="utf-8")
+
+        orders.unlink()
+        with _ApiServerContext(orders) as api:
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(api.base_url + "/health", timeout=5)
+            self.assertEqual(err.exception.code, 503)
+            err.exception.close()
+            client = OrdersApiClient(api.base_url, max_retries=0)
+            with patch("commerce_hub.pipeline.OrdersApiClient", return_value=client):
+                self._assert_failed_sync(api, "EXTRACT_ERROR")
+
+        orders.write_text("[]", encoding="utf-8")
+        with _ApiServerContext(orders) as api:
+            with urllib.request.urlopen(api.base_url + "/health", timeout=5) as response:
+                self.assertEqual(json.load(response)["orders"], 0)
+            result = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((result.orders_fetched, result.refunds_fetched), (0, 0))
+            self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 4200)
+
+    def test_item_id_cannot_be_reused_by_another_order(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        order = json.loads(path.read_text(encoding="utf-8"))[1]
+        order["updated_at"] = "2026-10-05T01:00:00Z"
+        order["items"][0]["item_id"] = "ITM0000003"
+        path.write_text(json.dumps([order]), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            self._assert_failed_sync(api, "VALIDATION_ERROR")
+
+    def test_raw_sql_and_publish_failures_recover_without_retagging_raw(self) -> None:
+        sql_dir = self.tmp_dir / "sql"
+        shutil.copytree(ROOT_DIR / "sql", sql_dir)
+        quality = sql_dir / "003_quality_checks.sql"
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            with (self.tmp_dir / "refunds.csv").open("a", newline="", encoding="utf-8") as fh:
+                csv.writer(fh).writerow([
+                    "REF_NEW", "ORD000002", "ITM0000002", "USD", "succeeded", "400",
+                    "2026-10-03T04:00:00Z", "2026-10-05T02:00:00Z",
+                ])
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute("ALTER TABLE raw.records ADD CONSTRAINT reject_new CHECK (source_id <> 'REF_NEW')")
+            self._assert_failed_sync(api, "RAW_ERROR")
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute("ALTER TABLE raw.records DROP CONSTRAINT reject_new")
+            quality.unlink()
+            self._assert_failed_sync(api, "READ_SQL_ERROR", sql_dir=sql_dir)
+            quality.write_text("SELECT 1 / 0", encoding="utf-8")
+            self._assert_failed_sync(api, "PUBLISH_ERROR", sql_dir=sql_dir)
+            quality.write_text(
+                "SELECT 'sentinel' AS check_name, FALSE AS passed, 1 AS failed_count, 'fail' AS details",
+                encoding="utf-8",
+            )
+            self._assert_failed_sync(api, "QUALITY_CHECK_FAILED", sql_dir=sql_dir)
+            recovered = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((recovered.new_raw_versions, recovered.refunds_published), (0, 1))
+            with psycopg.connect(self.db_url) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT q.error_code FROM raw.records r
+                    JOIN ops.quarantine q ON q.run_id = r.first_seen_run_id
+                    WHERE r.source_id = 'REF_NEW'
+                    """
+                ).fetchall()
+                self.assertEqual(rows, [("READ_SQL_ERROR",)])
+            self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 3800)
+
+    def test_advisory_lock_precedes_schema_setup_and_interrupted_run_is_closed(self) -> None:
+        entered = threading.Event()
+        resume = threading.Event()
+
+        def pause_before_schema(conn, sql_dir):
+            entered.set()
+            if not resume.wait(timeout=10):
+                raise TimeoutError("Writer did not resume")
+            init_schema(conn, sql_dir)
+
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with patch("commerce_hub.pipeline.init_schema", side_effect=pause_before_schema) as setup:
+                    writer = pool.submit(run_sync, self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+                    try:
+                        self.assertTrue(entered.wait(timeout=5))
+                        with self.assertRaisesRegex(PipelineFailureError, "another writer"):
+                            run_sync(self.db_url, api.base_url, self.tmp_dir)
+                        setup.assert_called_once()
+                    finally:
+                        resume.set()
+                    self.assertEqual(writer.result(timeout=10).status, "success")
+
+            before = self._published_state()
+            with patch("commerce_hub.pipeline._read_refunds_csv", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual(self._published_state(), before)
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            with psycopg.connect(self.db_url) as conn:
+                runs = conn.execute(
+                    """
+                    SELECT status, finished_at IS NOT NULL, error_code
+                    FROM ops.pipeline_runs LEFT JOIN ops.quarantine USING (run_id) ORDER BY run_id
+                    """
+                ).fetchall()
+                self.assertEqual(
+                    runs,
+                    [("success", True, None), ("failed", True, "INTERRUPTED"), ("success", True, None)],
+                )
+
+    def test_upper_boundary_is_published_on_next_run(self) -> None:
+        orders = self.tmp_dir / "orders.json"
+        payload = json.loads(orders.read_text(encoding="utf-8"))
+        payload[0]["updated_at"] = "2026-10-05T00:00:00Z"
+        orders.write_text(json.dumps(payload), encoding="utf-8")
+        refunds = self.tmp_dir / "refunds.csv"
+        content = refunds.read_text(encoding="utf-8").replace("2026-10-02T05:05:00Z", "2026-10-05T00:00:00Z")
+        refunds.write_text(content, encoding="utf-8")
+        with _ApiServerContext(orders) as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            self.assertEqual((first.orders_published, first.refunds_published), (2, 0))
+            second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((second.orders_published, second.refunds_published), (1, 1))
+            self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir)["passed"])
 
     def test_full_lifecycle_idempotency_late_refund_and_failure_isolation(self) -> None:
         t1 = datetime(2026, 10, 5, 0, 0, 0, tzinfo=timezone.utc)

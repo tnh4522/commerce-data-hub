@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from commerce_hub.core import (
+    REFUND_CSV_FIELDS,
     compute_reference_metrics,
     normalize_order,
     normalize_refund,
@@ -36,17 +37,6 @@ CATALOG: list[tuple[str, str, int]] = [
     ("SKU-018", "Cable Management Tray", 2600),
     ("SKU-019", "GaN Fast Charger 65W", 3500),
     ("SKU-020", "Travel Tech Organizer", 2900),
-]
-
-REFUND_CSV_FIELDS = [
-    "refund_id",
-    "order_id",
-    "item_id",
-    "currency",
-    "status",
-    "amount_cents",
-    "refunded_at",
-    "updated_at",
 ]
 
 
