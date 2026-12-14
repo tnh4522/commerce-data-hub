@@ -53,11 +53,11 @@ def bootstrap(password):
 
 
 def inventory(client, dashboard_id):
-    collection = client.collection()
+    board = client.request("GET", f"/dashboard/{dashboard_id}")
+    collection = board["collection_id"]
     items = client.request("GET", f"/collection/{collection}/items")["data"]
     expect(sorted((item["model"], item["name"]) for item in items),
            sorted([("dashboard", NAME)] + [("card", title) for _, title, *_ in cards()]))
-    board = client.request("GET", f"/dashboard/{dashboard_id}")
     expect(board["width"], "full")
     expect([t["name"] for t in board["tabs"]], list(TABS))
     expect(len(board["dashcards"]), 14)

@@ -7,7 +7,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-commerce}
       READER_PASSWORD: ${READER_PASSWORD:-hub_reader_password}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
@@ -21,7 +21,7 @@ services:
     build: .
     command: ["python", "-m", "commerce_hub", "serve-api", "--host", "0.0.0.0", "--port", "8080", "--data-dir", "/app/data"]
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./data:/app/data:ro
     healthcheck:
@@ -68,7 +68,7 @@ services:
   metabase:
     image: metabase/metabase:v0.65.9.4@sha256:01a2ae58116243d53aec7989cc51f8d650582ea4c8a9104320f9e3ad2201a031
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       MB_DB_TYPE: postgres
       MB_DB_DBNAME: metabaseappdb

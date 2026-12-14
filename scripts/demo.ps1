@@ -1,10 +1,12 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Interactive)
+param([switch]$Interactive, [switch]$Recovery)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+if ($Recovery -and $Interactive) { throw 'Recovery requires the automated API checks' }
+if ($Recovery) { . "$PSScriptRoot/recovery.ps1" }
 if ((Get-Location).Path -ne $root -or !(Test-Path -LiteralPath "$root/commerce_hub/generate.py")) {
     throw "Run scripts/demo.ps1 from the repository root: $root"
 }
@@ -73,7 +75,7 @@ Write-Host "Demo project $project in $demo"
 New-Item -ItemType Directory -Path $demo | Out-Null
 try {
     # Copy only the project's build inputs. Do not import the user's .env or data directory.
-    foreach ($file in 'Dockerfile', 'docker-compose.yml', 'pyproject.toml', 'requirements.txt') {
+    foreach ($file in 'Dockerfile', '.dockerignore', 'docker-compose.yml', 'pyproject.toml', 'requirements.txt') {
         Copy-Item -LiteralPath (Join-Path $root $file) -Destination $demo
     }
     foreach ($folder in 'commerce_hub', 'sql', 'dashboard', 'docker', 'scenarios', 'fixtures', 'tests') {
@@ -141,9 +143,9 @@ services:
     # Only this command is expected to fail. Connectivity or process errors are not a pass.
     $rejected = & docker @compose @tool sync --refunds-csv /app/scenarios/over_refund.csv 2>&1
     if ($LASTEXITCODE -ne 1 -or "$rejected" -notmatch 'Sync FAILED: VALIDATION_ERROR .*REF900001') {
-        throw "Unexpected rejection result: $rejected"
+        throw "Unexpected rejection result (exit $LASTEXITCODE)"
     }
-    Write-Host "$rejected"
+    Write-Host 'Run 4 rejected as expected (VALIDATION_ERROR)'
     $after = Test-HubPublication 3 86250150
     $rejectedState = Get-HubEvidence
     if ($before -ne $after -or $rejectedState.raw -ne 10909 -or $rejectedState.first_seen -ne 4 -or
@@ -177,6 +179,7 @@ services:
     }
     if ((Test-HubPublication 5 86250150) -ne $recovered) { throw 'Checkpoint changed after restart' }
     Write-Host 'Demo passed. Run 4 rejected, run 3 preserved, publication 5 verified after restart.'
+    if ($Recovery) { Test-HubRecovery }
 }
 finally {
     try {

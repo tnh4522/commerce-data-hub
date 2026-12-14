@@ -45,7 +45,9 @@ class CheckCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             (source / "manifest.json").write_text(json.dumps(totals), encoding="utf-8")
-            with patch.object(benchmark, "compose", side_effect=["", json.dumps(sync), json.dumps(report)]) as run:
+            with patch.object(benchmark, "verify_seed"), patch.object(
+                benchmark, "compose", side_effect=["", json.dumps(sync), json.dumps(report)]
+            ) as run:
                 row = next(benchmark.trial_rows(1, source))
             self.assertEqual(row["net_sales_cents"], totals["net_sales_cents"])
             command = run.call_args.args[-2]
