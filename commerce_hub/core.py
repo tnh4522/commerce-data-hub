@@ -227,9 +227,10 @@ def normalize_order(raw: dict[str, Any]) -> NormalizedOrder:
         paid_at = parse_utc_timestamp(
             raw_paid_at, field_name="paid_at", entity_type="order", entity_id=order_id
         )
-        if paid_at < created_at:
+        if not created_at <= paid_at <= updated_at:
             raise ValidationError(
-                f"Order paid_at ({paid_at.isoformat()}) < created_at ({created_at.isoformat()})",
+                f"Order paid_at ({paid_at.isoformat()}) must be between "
+                f"created_at ({created_at.isoformat()}) and updated_at ({updated_at.isoformat()})",
                 entity_type="order",
                 entity_id=order_id,
             )

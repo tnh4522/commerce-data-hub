@@ -28,6 +28,7 @@ from commerce_hub.core import (
     validate_refunds_against_orders,
 )
 from commerce_hub.http_client import OrdersApiClient
+from commerce_hub.quality import QualityContractError, read_quality_checks
 from commerce_hub.reconciliation import reconcile
 
 ADVISORY_LOCK_ID = 724001
@@ -271,11 +272,11 @@ def run_sync(
                 (SOURCE_NAME,),
             )
             row = cur.fetchone()
-            if full or row is None:
+            checkpoint_dt = _ensure_utc(row[0]) if row is not None else None
+            if full or checkpoint_dt is None:
                 lower = EPOCH_UTC
                 mode = "full"
             else:
-                checkpoint_dt = _ensure_utc(row[0])
                 lower = max(EPOCH_UTC, checkpoint_dt - timedelta(hours=LOOKBACK_HOURS))
                 mode = "incremental"
 
@@ -290,9 +291,15 @@ def run_sync(
             run_id = int(cur.fetchone()[0])
         conn.commit()
 
-        stage = "extract"
+        stage = "window"
         quality_rows = None
         try:
+            if checkpoint_dt is not None and upper < checkpoint_dt:
+                raise ValueError(
+                    f"Refusing to move checkpoint backwards: upper={upper.isoformat()} "
+                    f"last_successful_upper={checkpoint_dt.isoformat()}"
+                )
+            stage = "extract"
             client = OrdersApiClient(api_base_url)
             raw_orders = client.fetch_orders(lower=lower, upper=upper)
             raw_refunds = read_refunds_csv(csv_path)
@@ -451,8 +458,7 @@ def run_sync(
                     cur.execute("ANALYZE stg.orders, stg.order_items, stg.refunds")
 
                 # Run 14 SQL quality checks inside the same transaction
-                cur.execute(quality_sql)
-                quality_rows = cur.fetchall()
+                quality_rows = read_quality_checks(cur, quality_sql)
                 failed_checks = [r for r in quality_rows if not r["passed"]]
                 if failed_checks:
                     summary = "; ".join(f"{r['check_name']}({r['failed_count']})" for r in failed_checks)
@@ -496,6 +502,9 @@ def run_sync(
                 error_code = "VERSION_CONFLICT" if isinstance(exc, VersionConflictError) else "VALIDATION_ERROR"
                 source_type = exc.entity_type or source_type
                 source_id = exc.entity_id or source_id
+            elif isinstance(exc, QualityContractError):
+                source_id = "quality_checks"
+                error_code = "QUALITY_CONTRACT_ERROR"
             elif isinstance(exc, PipelineFailureError):
                 source_id = "quality_checks"
                 error_code = "QUALITY_CHECK_FAILED"
@@ -549,8 +558,12 @@ def run_check(
             )
             publication = cur.fetchone()
             upper = publication["window_upper"] if publication else None
-            cur.execute(quality_sql)
-            checks = cur.fetchall()
+            sql_error = None
+            try:
+                checks = read_quality_checks(cur, quality_sql)
+            except QualityContractError as exc:
+                sql_error = f"QUALITY_CONTRACT_ERROR: {exc}"
+                checks = []
 
             cur.execute(
                 """
@@ -572,8 +585,8 @@ def run_check(
             sections = reconcile(cur, data_dir, upper, db_totals, acceptance=acceptance)
 
     failed_checks = [c for c in checks if not c["passed"]]
-    reconciliation_errors = []
-    coverage = {"SQL": "FAIL" if failed_checks else "PASS"}
+    reconciliation_errors = [sql_error] if sql_error else []
+    coverage = {"SQL": "FAIL" if sql_error or failed_checks else "PASS"}
     for name, errors in sections.items():
         if errors is None:
             coverage[name] = "SKIP"

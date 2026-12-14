@@ -11,6 +11,8 @@ import urllib.request
 from datetime import datetime
 from typing import Any, Callable
 
+from commerce_hub.core import ValidationError, parse_utc_timestamp
+
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404})
 
@@ -117,6 +119,7 @@ class OrdersApiClient:
         seen_cursors: set[str] = set()
         seen_order_ids: set[str] = set()
         cursor: str | None = None
+        last_key: tuple[datetime, str] | None = None
 
         while True:
             params: dict[str, str] = {
@@ -130,19 +133,42 @@ class OrdersApiClient:
             url = f"{self.base_url}/orders?{query}"
 
             payload = self._get_json(url)
+            if not isinstance(payload, dict) or "next_cursor" not in payload:
+                raise ApiContractError("Expected an orders page with an explicit next_cursor")
+            next_cursor = payload["next_cursor"]
+            if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor.strip()):
+                raise ApiContractError("next_cursor must be a non-empty string or null")
             page_orders = payload.get("orders")
             if not isinstance(page_orders, list):
                 raise ApiContractError("API response missing 'orders' list")
+            if not page_orders and next_cursor is not None:
+                raise ApiContractError("Empty orders page cannot advance the cursor")
 
             for order in page_orders:
-                oid = str(order.get("order_id", ""))
+                if not isinstance(order, dict):
+                    raise ApiContractError("Expected an order object")
+                oid = order.get("order_id")
+                if not isinstance(oid, str) or not oid.strip():
+                    raise ApiContractError("Expected a non-empty order_id")
+                oid = oid.strip()
                 if oid in seen_order_ids:
                     raise ApiContractError(f"Duplicate order_id {oid!r} returned across pages")
+                try:
+                    updated_at = parse_utc_timestamp(
+                        order.get("updated_at"), field_name="updated_at", entity_type="order", entity_id=oid
+                    )
+                except ValidationError as exc:
+                    raise ApiContractError(f"Invalid updated_at for order {oid!r}: {exc}") from exc
+                if not lower <= updated_at < upper:
+                    raise ApiContractError(f"Order {oid!r} updated at {updated_at} outside [{lower}, {upper})")
+                key = (updated_at, oid)
+                if last_key is not None and key <= last_key:
+                    raise ApiContractError(f"Orders out of sequence at {key}, previous key {last_key}")
+                last_key = key
                 seen_order_ids.add(oid)
                 all_orders.append(order)
 
-            next_cursor = payload.get("next_cursor")
-            if not next_cursor:
+            if next_cursor is None:
                 break
             if next_cursor in seen_cursors:
                 raise ApiContractError(f"Repeated pagination cursor detected: {next_cursor}")
