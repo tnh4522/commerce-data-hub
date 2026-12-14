@@ -2,6 +2,18 @@
 
 On 14 December 2026, the median time for an unchanged sync fell from **13.273 s to 2.830 s** including Docker Compose. The same 903 refund rows were read in both versions. Neither rerun wrote a new version or changed net sales.
 
+## Milestone 10 verification
+
+On 14 December 2026, the [same runner](../scripts/benchmark.py) completed nine checks on [97cfc12](https://github.com/tnh4522/commerce-data-hub/commit/97cfc124b68c35a46584d92647379dc862f6cbf1). The input had 10,000 orders and 903 initial refunds. The first attempt stopped at the input count check because the rehearsal copy already contained five late refunds. The [recorded trials](benchmarks/m10.csv) used a freshly generated export with the same order file hash and a new database per trial.
+
+| Step | Pipeline seconds, median (range) | Compose seconds, median (range) | Net sales (USD) |
+|---|---:|---:|---:|
+| Full load | 10.950 (10.871–11.004) | 13.095 (13.052–13.185) | 862,700.00 |
+| Unchanged | 0.765 (0.739–0.880) | 3.055 (2.949–3.200) | 862,700.00 |
+| Five late refunds | 0.933 (0.765–1.361) | 3.218 (2.909–4.758) | 862,501.50 |
+
+The measurements cover sync only. The [restart and dashboard checks](METABASE_HANDOFF.md) ran separately. These three samples per step describe the local workload. The earlier comparison below used different commits.
+
 ## Measurements
 
 Each cell reports the median in seconds followed by the minimum and maximum across three trials. The baseline was [8e2bf7d](https://github.com/tnh4522/commerce-data-hub/commit/8e2bf7dbc65922a01c022fb978501e1cc003afd1). The demo and second series used [b47d2da](https://github.com/tnh4522/commerce-data-hub/commit/b47d2da08d1c962e102b66bcdef639d46e645b4b). Download the individual observations for the [baseline](demo/baseline.csv) and [demo](demo/measurements.csv).

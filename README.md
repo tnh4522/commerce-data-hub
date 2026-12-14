@@ -28,9 +28,11 @@ Từ thư mục gốc, dùng Docker Compose hỗ trợ `!reset` và `!override`.
 pwsh -NoProfile -File ./scripts/demo.ps1
 ```
 
-[Script](scripts/demo.ps1) tạo thư mục tạm, cấu hình từ `.env.example`, dữ liệu mẫu, tên dự án Compose và volume riêng. PostgreSQL và mock API chỉ dùng mạng nội bộ. Docker cấp cổng Metabase trên `127.0.0.1`. Python chạy bên trong container. Script kiểm tra lần nạp 10.000 đơn, chạy lại với `new_raw=0`, công bố 5 khoản hoàn và từ chối lô lỗi. Lần công bố cuối phải vẫn là lượt 3 với cùng `upper` và 86.250.150 cent.
+[Script](scripts/demo.ps1) tạo thư mục tạm, cấu hình từ `.env.example`, dữ liệu mẫu, tên dự án Compose và volume riêng. PostgreSQL và mock API chỉ dùng mạng nội bộ. Docker cấp cổng Metabase trên `127.0.0.1`. Python chạy bên trong container. Chế độ mặc định tạo tài khoản quản trị dùng một lần trên Metabase trống và chạy [kiểm thử API](tests/metabase_demo.py) qua `hub_reader`. Script dựng dashboard hai lần, kiểm tra ba lựa chọn kênh và ngày trống trên fixture ba đơn, rồi kiểm tra cùng dashboard với 10.000 đơn.
 
-Thêm `-Interactive` để dừng sau từng bước và xem dashboard. Đợi Metabase khởi động tại URL được in ra, tạo tài khoản tạm rồi làm theo lời nhắc để dựng dashboard. Khi kết thúc hoặc gặp lỗi, script dọn dự án vừa tạo, bao gồm dữ liệu Metabase tạm. Nếu bị tắt cưỡng bức, xem tên `hubdemo…` và đường dẫn ở dòng đầu. Chỉ trong thư mục tạm tương ứng, xác nhận đúng dự án với `docker compose -p <tên> -f docker-compose.yml -f scripts/benchmark.compose.yml -f demo.yml ps` trước khi thay `ps` bằng `--profile tools down --volumes --rmi local`. Không chạy lệnh dọn từ thư mục làm việc chính.
+Sau khi nạp, chạy lại và thêm 5 khoản hoàn, lô lỗi ở lượt 4 phải giữ nguyên lượt 3 với cùng `upper` và 86.250.150 cent. Dùng lại CSV hợp lệ sẽ công bố lượt 5. Script dừng, khởi động lại các dịch vụ và đọc lại dashboard mà không dựng lại. Xem [quy trình bàn giao và phục hồi](docs/METABASE_HANDOFF.md). Bài kiểm thử Metabase chạy theo yêu cầu để giữ hai job CI trên mỗi PR.
+
+Thêm `-Interactive` để chuyển sang chế độ thủ công, dừng sau từng bước và xem dashboard. Chế độ này bỏ qua bộ kiểm tra API tự động. Đợi Metabase khởi động tại URL được in ra, tạo tài khoản tạm rồi làm theo lời nhắc để dựng dashboard. Khi kết thúc hoặc gặp lỗi, script dọn dự án vừa tạo, bao gồm dữ liệu Metabase tạm. Nếu bị tắt cưỡng bức, xem tên `hubdemo…` và đường dẫn ở dòng đầu. Chỉ trong thư mục tạm tương ứng, xác nhận đúng dự án với `docker compose -p <tên> -f docker-compose.yml -f scripts/benchmark.compose.yml -f demo.yml ps` trước khi thay `ps` bằng `--profile tools down --volumes --rmi local`. Không chạy lệnh dọn từ thư mục làm việc chính.
 
 ## Chạy nhanh trên máy sạch
 
@@ -66,7 +68,7 @@ docker compose up -d metabase
 
 ```bash
 docker compose run --rm --build pipeline python -m commerce_hub sync --full
-docker compose run --rm pipeline python -m commerce_hub check --acceptance
+docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
 | Lệnh | Phạm vi kiểm tra |
@@ -92,7 +94,7 @@ Chạy lại `sync` — số đơn/refund và tổng tiền không đổi (`new_
 
 ```bash
 docker compose run --rm pipeline python -m commerce_hub sync
-docker compose run --rm pipeline python -m commerce_hub check --acceptance
+docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
 Thêm late refund và chạy incremental sync:
@@ -101,7 +103,7 @@ Thêm late refund và chạy incremental sync:
 python -m commerce_hub add-late-refunds --data-dir data --count 5 --seed 9999
 python -c "import time; time.sleep(2)"
 docker compose run --rm pipeline python -m commerce_hub sync
-docker compose run --rm pipeline python -m commerce_hub check --acceptance
+docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
 Chờ hai giây để `upper` vượt qua giây ghi refund. Kiểm tra `published(orders=0, refunds=5)` và `"net_sales_cents": 86250150` trong kết quả. Nếu mới thấy `new_raw=5` nhưng chưa công bố, kiểm tra đồng hồ máy và container rồi chỉ chạy lại `sync` và `check --acceptance`. Đừng thêm 5 dòng lần nữa.
@@ -117,10 +119,19 @@ Lệnh trên trả mã 1, ghi lỗi vào `ops.quarantine` và đánh dấu lư�
 Chạy riêng lệnh sau và so sánh dòng `Published run_id` cùng mốc `upper` với bước 4. Cả hai phải giữ nguyên. Trên database mới theo đúng trình tự demo, lượt 4 thất bại và lượt 3 vẫn là lượt được công bố.
 
 ```bash
-docker compose run --rm pipeline python -m commerce_hub check --acceptance
+docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
 ### 6. Khôi phục sau khi đồng bộ gặp lỗi
+
+Trong demo, đường dẫn CSV lỗi chỉ áp dụng cho một lần chạy. Bỏ tham số `--refunds-csv` để sử dụng lại tệp đã đối soát. Trên nguồn thật, xác minh bản sửa trước khi chạy lại.
+
+```bash
+docker compose run --rm pipeline python -m commerce_hub sync
+docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
+```
+
+Xác nhận `run_id=5`, `snapshot=CURRENT` và doanh số ròng vẫn là 86.250.150 cent. Lỗi ở lượt 4 còn trong lịch sử.
 
 **Khi ghi tệp bị gián đoạn.** `add-late-refunds` kiểm tra các chỉ số trong manifest cũ và bản mới trước khi thay CSV rồi thay manifest. Đây là hai thao tác riêng. Nếu bước thứ hai lỗi, công cụ khôi phục CSV cũ. Trong khi còn `.commerce-hub-write`, các lệnh ghi tiếp theo và bước đọc CSV sẽ từ chối chạy.
 
@@ -197,7 +208,7 @@ docker compose run --rm --build pipeline python -m unittest discover -s tests -v
 
 ## Thiết lập Dashboard trên Metabase
 
-Compose ghim Metabase `v0.65.9.4`. Sau lần `sync` thành công, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
+Compose ghim Metabase `v0.65.9.4`. Các thẻ vận hành cần [migration 005](sql/005_reconciliation.sql). Sau khi chạy `sync` thành công bằng image mới và `check --record`, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
 
 ```bash
 docker compose run --rm --no-deps --build pipeline python dashboard/provision.py
@@ -211,9 +222,9 @@ Với volume PostgreSQL đã tồn tại, dùng mật khẩu hiện tại của 
 |---|---|
 | Sales Overview | Chọn khoảng **Event date** theo ngày thanh toán hoặc phát sinh hoàn tiền tại Việt Nam. Các thẻ hiển thị số đơn đã thanh toán, tiền hàng, hoàn tiền và doanh số ròng. Hai biểu đồ so sánh doanh số theo ngày và theo kênh. |
 | Orders & Products | **Paid date** chọn nhóm đơn theo ngày thanh toán gốc. AOV sau hoàn gồm mọi khoản hoàn thành công đã biết. Số lượng theo SKU là số bán ra. |
-| Data Operations | **Latest run** là lượt chạy mới nhất. **Published run** là lượt mà checkpoint đang trỏ tới. Xem số dòng bị cách ly, lịch sử chạy và chênh lệch giữa staging với từng mart theo cent. Số đơn chỉ đối soát với báo cáo cohort. |
+| Data Operations | **Latest attempt** hiển thị lượt mới nhất. **Publication** hiển thị lượt công bố, mốc chốt, thời gian công bố theo UTC+7 và tuổi dữ liệu tính từ lần thành công. **Reconciliation** là lần đối soát đã ghi gần nhất của đúng lượt và mốc chốt đó. Dấu `?` biểu thị số dòng chờ chưa biết. |
 
-Hai trang kinh doanh dùng chung bộ lọc **Channel** gồm `all`, `web`, `marketplace`. Bộ lọc ngày riêng của từng trang mặc định từ 01/09 đến 30/11/2026. Với [fixture ba đơn](docs/KPI_DEFINITIONS.md), doanh số ròng lần lượt là 42, 22 và 20 USD. Chọn cả hai đầu khoảng ngày sự kiện là 02/10 để thấy −6 USD. Đặt lại kênh `all`, chọn ngày thanh toán 30/09 để thấy AOV sau hoàn 12 USD. Khoảng ngày trống cho 0 đơn và AOV trống. Sau một lượt hoàn vượt mức, **Latest run** hiển thị `failed` và **Published run** vẫn trỏ tới lượt thành công trước đó.
+Hai trang kinh doanh dùng chung bộ lọc **Channel** gồm `all`, `web`, `marketplace`. Bộ lọc ngày riêng của từng trang mặc định từ 01/09 đến 30/11/2026. Với [fixture ba đơn](docs/KPI_DEFINITIONS.md), doanh số ròng lần lượt là 42, 22 và 20 USD. Chọn cả hai đầu khoảng ngày sự kiện là 02/10 để thấy −6 USD. Đặt lại kênh `all`, chọn ngày thanh toán 30/09 để thấy AOV sau hoàn 12 USD. Khoảng ngày trống cho 0 đơn và AOV trống. Sau một lượt hoàn vượt mức, **Latest attempt** hiển thị `failed` và **Publication** vẫn trỏ tới lượt thành công trước đó.
 
 ## Tài liệu tham khảo thêm
 
