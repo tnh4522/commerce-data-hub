@@ -15,6 +15,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -298,8 +299,9 @@ class DatabaseIntegrationTests(unittest.TestCase):
 
     def _assert_failed_sync(self, api: _ApiServerContext, code: str, **options) -> None:
         before = self._published_state()
+        options.setdefault("upper_override", NEXT_TIME)
         with self.assertRaisesRegex(PipelineFailureError, code):
-            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME, **options)
+            run_sync(self.db_url, api.base_url, self.tmp_dir, **options)
         self.assertEqual(self._published_state(), before)
         with psycopg.connect(self.db_url) as conn:
             latest = conn.execute(
@@ -310,6 +312,97 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 """
             ).fetchone()
             self.assertEqual(latest, ("failed", True, code))
+
+    def test_reject_regressed_window_even_on_full_sync(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            for full in (False, True):
+                with self.subTest(full=full), patch.object(OrdersApiClient, "fetch_orders") as fetch:
+                    self._assert_failed_sync(api, "WINDOW_ERROR", full=full, upper_override=BASE_TIME)
+                    fetch.assert_not_called()
+                    with psycopg.connect(self.db_url) as conn:
+                        message, = conn.execute(
+                            "SELECT error_message FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"
+                        ).fetchone()
+                    self.assertIn(BASE_TIME.isoformat(), message)
+                    self.assertIn(NEXT_TIME.isoformat(), message)
+            same = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((same.new_raw_versions, same.window_upper), (0, NEXT_TIME))
+
+    def test_invalid_api_response_and_payment_do_not_reach_marts(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        order = json.loads(path.read_text(encoding="utf-8"))[2]
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            order["updated_at"] = NEXT_TIME.isoformat()
+            for page in ({"orders": [order], "next_cursor": None}, {"orders": []}):
+                with patch.object(OrdersApiClient, "_get_json", return_value=page):
+                    self._assert_failed_sync(api, "EXTRACT_ERROR")
+            order.update(updated_at=BASE_TIME.isoformat(), paid_at="2026-11-01T00:00:00Z")
+            with patch.object(OrdersApiClient, "_get_json", return_value={"orders": [order], "next_cursor": None}):
+                self._assert_failed_sync(api, "VALIDATION_ERROR")
+            recovered = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual(recovered.new_raw_versions, 0)
+        self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 4200)
+
+        # Older installations may already contain a payment after its update.
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("UPDATE stg.orders SET paid_at = '2026-11-01T00:00:00Z' WHERE order_id = 'ORD000003'")
+        code, output = self._check_cli("--sql-only")
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL] orders_timestamp_order (failed_count=1)", output)
+
+    def test_malformed_quality_results_fail_both_sync_and_check(self) -> None:
+        sql_dir = self.tmp_dir / "sql"
+        shutil.copytree(ROOT_DIR / "sql", sql_dir)
+        quality = sql_dir / "003_quality_checks.sql"
+        original = quality.read_text(encoding="utf-8").strip().removesuffix(";")
+        bad_queries = {
+            "empty": "SELECT * FROM checks WHERE FALSE",
+            "missing": "SELECT * FROM checks LIMIT 13",
+            "duplicate": "SELECT 'orders_have_items' AS check_name, passed, failed_count, details FROM checks",
+            "unknown": "SELECT check_name || '_v2' AS check_name, passed, failed_count, details FROM checks",
+            "null": "SELECT check_name, NULL::boolean AS passed, failed_count, details FROM checks",
+            "null count": "SELECT check_name, passed, NULL AS failed_count, details FROM checks",
+            "null details": "SELECT check_name, passed, failed_count, NULL AS details FROM checks",
+            "null name": "SELECT NULL AS check_name, passed, failed_count, details FROM checks",
+            "negative": "SELECT check_name, FALSE AS passed, -1 AS failed_count, details FROM checks",
+            "inconsistent": "SELECT check_name, TRUE AS passed, 1 AS failed_count, details FROM checks",
+            "type": "SELECT check_name, 1 AS passed, failed_count, details FROM checks",
+            "shape": "SELECT check_name, passed, failed_count FROM checks",
+            "extra results": "SELECT * FROM checks; SELECT 1",
+        }
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            with (self.tmp_dir / "refunds.csv").open("a", encoding="utf-8", newline="") as f:
+                csv.writer(f).writerow(["LATE", "ORD000002", "ITM0000002", "USD", "succeeded", "400",
+                                        "2026-10-03T04:00:00Z", "2026-10-05T02:00:00Z"])
+            for label, projection in bad_queries.items():
+                with self.subTest(label=label):
+                    quality.write_text(f"WITH checks AS ({original}) {projection}", encoding="utf-8")
+                    self._assert_failed_sync(api, "QUALITY_CONTRACT_ERROR", sql_dir=sql_dir)
+                    report = run_check(self.db_url, sql_dir=sql_dir)
+                    self.assertFalse(report["passed"])
+                    self.assertEqual(report["coverage"]["SQL"], "FAIL")
+                    self.assertIn("QUALITY_CONTRACT_ERROR", report["reconciliation_errors"][0])
+                    self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+            with patch("commerce_hub.pipeline.run_check", partial(run_check, sql_dir=sql_dir)):
+                code, output = self._check_cli("--sql-only")
+                self.assertEqual(code, 1)
+                self.assertIn("[FAIL] SQL", output)
+                self.assertIn("QUALITY_CONTRACT_ERROR", output)
+            with psycopg.connect(self.db_url) as conn:
+                stored = conn.execute(
+                    """SELECT count(*) FROM ops.quality_results JOIN ops.pipeline_runs USING (run_id)
+                       WHERE status = 'failed'"""
+                ).fetchone()
+                self.assertEqual(stored, (0,))
+            recovered = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((recovered.new_raw_versions, recovered.refunds_published), (0, 1))
+            report = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertTrue(report["passed"])
+            self.assertEqual(len(report["checks"]), 14)
+            self.assertEqual(report["db_totals"]["net_sales_cents"], 3800)
 
     def test_missing_and_invalid_sources_are_distinct_from_empty_sources(self) -> None:
         orders = self.tmp_dir / "orders.json"
@@ -374,11 +467,24 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self._assert_failed_sync(api, "READ_SQL_ERROR", sql_dir=sql_dir)
             quality.write_text("SELECT 1 / 0", encoding="utf-8")
             self._assert_failed_sync(api, "PUBLISH_ERROR", sql_dir=sql_dir)
-            quality.write_text(
-                "SELECT 'sentinel' AS check_name, FALSE AS passed, 1 AS failed_count, 'fail' AS details",
-                encoding="utf-8",
-            )
+            original = (ROOT_DIR / "sql" / quality.name).read_text(encoding="utf-8").strip().removesuffix(";")
+            quality.write_text(f"""
+                WITH original AS ({original})
+                SELECT check_name, check_name <> 'orders_have_items' AS passed,
+                       CASE WHEN check_name = 'orders_have_items' THEN 1 ELSE 0 END AS failed_count,
+                       'sentinel' AS details FROM original
+            """, encoding="utf-8")
             self._assert_failed_sync(api, "QUALITY_CHECK_FAILED", sql_dir=sql_dir)
+            with patch("commerce_hub.pipeline.run_check", partial(run_check, sql_dir=sql_dir)):
+                code, output = self._check_cli("--sql-only")
+                self.assertEqual(code, 1)
+                self.assertIn("[FAIL] orders_have_items (failed_count=1)", output)
+                self.assertNotIn("QUALITY_CONTRACT_ERROR", output)
+            with psycopg.connect(self.db_url) as conn:
+                failed = conn.execute(
+                    "SELECT check_name, failed_count FROM ops.quality_results WHERE NOT passed"
+                ).fetchall()
+            self.assertEqual(failed, [("orders_have_items", 1)])
             recovered = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             self.assertEqual((recovered.new_raw_versions, recovered.refunds_published), (0, 1))
             with psycopg.connect(self.db_url) as conn:

@@ -44,13 +44,13 @@ WITH checks AS (
 
     UNION ALL
 
-    -- 4. Order updated_at >= created_at
+    -- 4. An update cannot precede creation or the payment it reports
     SELECT
         'orders_timestamp_order',
         COUNT(*)::BIGINT,
-        'Orders with updated_at < created_at'
+        'Orders updated before creation or payment'
     FROM stg.orders
-    WHERE updated_at < created_at
+    WHERE updated_at < created_at OR updated_at < paid_at
 
     UNION ALL
 

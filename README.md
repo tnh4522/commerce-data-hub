@@ -105,6 +105,21 @@ Mock API đọc `data/orders.json` một lần khi khởi động. Nếu thiếu
 
 Mỗi lần đồng bộ đọc lại `refunds.csv`. Tệp cần có đủ tám cột như [CSV mẫu](fixtures/three_orders_refunds.csv), mỗi cột xuất hiện đúng một lần. Tệp chỉ có tiêu đề hợp lệ và snapshot đơn hàng `[]` đều được chấp nhận. Nếu thiếu CSV hoặc sai cấu trúc, hãy sửa nguồn rồi chạy lại `sync`.
 
+**Trước khi nâng cấp volume đã có dữ liệu**, dùng tài khoản đọc để thống kê đơn vi phạm thứ tự thời gian. Lệnh dưới đây dùng cấu hình Compose mặc định.
+
+```bash
+docker compose exec -T postgres psql -X -U hub_reader -d commerce -c "SELECT COUNT(*) AS bad_timestamps FROM stg.orders WHERE updated_at < created_at OR updated_at < paid_at"
+```
+
+Nếu có dòng vi phạm, đối chiếu với nguồn và yêu cầu bản sửa có `updated_at` mới hơn. Với đơn đã thanh toán, cần `created_at <= paid_at <= updated_at`. Pipeline không tự sửa ngày hoặc thay đổi ràng buộc trên bảng cũ.
+
+| Mã lỗi khi đồng bộ | Cách kiểm tra và phục hồi |
+|---|---|
+| `WINDOW_ERROR` | So sánh `upper` và `last_successful_upper` trong log, kiểm tra đồng hồ trước khi chạy lại. Cả nạp đủ và tăng dần đều từ chối mốc lùi. Có thể chạy lại cùng giây. |
+| `EXTRACT_ERROR` | Kiểm tra nguồn và phân trang. API phải trả đơn trong `[lower, upper)`, tăng nghiêm ngặt theo `(updated_at, order_id)` xuyên suốt các trang. Mỗi trang có `next_cursor` dạng chuỗi không rỗng hoặc `null` cho trang cuối. |
+| `QUALITY_CONTRACT_ERROR` | So khớp [truy vấn SQL](sql/003_quality_checks.sql) với [bộ tên v1](commerce_hub/quality.py). Cả `sync` và `check` yêu cầu đủ 14 tên duy nhất, mô tả hợp lệ và `passed` đúng khi số lỗi bằng 0. |
+| `QUALITY_CHECK_FAILED` | Bộ kết quả hợp lệ nhưng dữ liệu không đạt. Xem `check_name` và `failed_count` trong `ops.quality_results` theo `run_id`, sửa nguồn và chạy lại. |
+
 Chỉ một lượt đồng bộ được giữ khóa ghi từ trước khi khởi tạo schema đến khi đóng kết nối. Khi gặp lỗi, tra `ops.pipeline_runs` và `ops.quarantine` theo `run_id` để xem giai đoạn, mã lỗi và bản ghi liên quan. Các phiên bản raw đã lưu giữ nguyên `first_seen_run_id`. Staging và checkpoint chỉ thay đổi khi công bố thành công. Nếu tiến trình bị ngắt, lượt kế tiếp sau khi lấy được khóa sẽ đánh dấu lượt còn `running` là `failed` với mã `INTERRUPTED`.
 
 ## Chạy bộ kiểm thử (Unit + Integration DB)

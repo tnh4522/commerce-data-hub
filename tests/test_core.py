@@ -24,6 +24,15 @@ SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 
 class CoreContractTests(unittest.TestCase):
+    def test_payment_must_be_known_by_the_update_time(self) -> None:
+        order = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))[0]
+        order["paid_at"] = "2026-09-30T17:05:00+07:00"
+        normalized = normalize_order(order)
+        self.assertEqual(normalized.paid_at, normalized.updated_at)
+        order["paid_at"] = "2026-09-30T17:05:01+07:00"
+        with self.assertRaisesRegex(ValidationError, "paid_at.*updated_at"):
+            normalize_order(order)
+
     def test_three_order_hand_check_fixture(self) -> None:
         raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
         with (FIXTURES_DIR / "three_orders_refunds.csv").open("r", newline="", encoding="utf-8") as fh:
