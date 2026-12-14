@@ -4,9 +4,9 @@
 
 A retailer sells through its website and a marketplace. The orders API and the refund export arrive on different schedules. When a refund appears days after payment, finance needs to know **when the money went back**, while merchandising needs to know **what the original orders earned**.
 
-I tested both questions on 10,000 synthetic orders using [commit b47d2da](https://github.com/tnh4522/commerce-data-hub/commit/b47d2da08d1c962e102b66bcdef639d46e645b4b). Five late refunds reduced net sales by **USD 198.50**. Just three additional orders joined the set of refunded orders. The number of paid orders stayed at 8,509.
+I tested both questions on 10,000 synthetic orders with the [automated walkthrough](../scripts/demo.ps1). Five late refunds reduced net sales by **USD 198.50**. Just three additional orders joined the set of refunded orders. The number of paid orders stayed at 8,509.
 
-## From load to rollback
+## From initial load to recovery
 
 The walkthrough starts with an empty database and uses the default dashboard dates of September 1 through November 30, 2026, across both channels. Monetary values are in USD.
 
@@ -16,6 +16,7 @@ The walkthrough starts with an empty database and uses the default dashboard dat
 | 2 · Same input | 0 | 0 | 726 | 31,281.00 | 862,700.00 | 2 |
 | 3 · Late refunds | 5 | 5 | 729 | 31,479.50 | 862,501.50 | 3 |
 | 4 · Invalid refund | 1 | 0 | 729 | 31,479.50 | 862,501.50 | 3 |
+| 5 · Valid CSV restored | 0 | 0 | 729 | 31,479.50 | 862,501.50 | 5 |
 
 ### Sales Overview
 
@@ -38,11 +39,15 @@ Across all paid orders, the post-refund average order value is USD 862,501.50 di
 
 ### Data Operations
 
-Run 4 read [a deliberately invalid CSV](../scenarios/over_refund.csv). With seed `20261213`, order `ORD000001` was pending. Validation rejected its refund before the amount check. The rejected version remained in raw history and one diagnostic appeared in quarantine. The dashboard shows zero checks for run 4 because validation stopped the run before the SQL checks began.
+Run 4 read [a deliberately invalid CSV](../scenarios/over_refund.csv). With seed `20261213`, order `ORD000001` was pending. Validation rejected its refund before the amount check. The rejected version remained in raw history and one diagnostic appeared in quarantine. The dashboard labels the SQL checks for run 4 **Not run**. The published data from run 3 passed all 14 checks.
 
-Both before and after the failure, `ops.checkpoints` pointed to **run 3** with the same exclusive cutoff of **2026-12-14 10:35:04 UTC**. Running `check --acceptance` again against the original source files passed all 14 SQL checks and reconciled the three reports. The checkpoint identifies the publication that readers can rely on.
+The screenshot shows the checkpoint for run 3 at **22:29:39 UTC+7**. Publication finished one second later. A separate `check --acceptance --record` at 22:29:49 verified the same cutoff against the original files. The three reports matched staging to the cent.
 
 ![Data Operations with run 4 failed, run 3 published, one quarantined row and zero reconciliation differences](demo/data-operations.png)
+
+Run 5 used the original verified export again. It published no duplicate rows, recorded no new raw versions and moved the checkpoint forward. After a service restart, the [Metabase API test](../tests/metabase_demo.py) queried the existing dashboard without provisioning it again. The dashboard, three tabs and 14 cards retained their IDs. Net sales remained USD 862,501.50.
+
+![Data Operations after recovery, showing run 5 published and the failed run in history](demo/recovered.png)
 
 ## How the pipeline protects these numbers
 
@@ -52,6 +57,6 @@ Both before and after the failure, `ops.checkpoints` pointed to **run 3** with t
 
 ## What changed after profiling
 
-On this machine, the median unchanged sync fell from **13.273 s to 2.830 s** including Compose startup. The initial load now refreshes PostgreSQL statistics before the mart checks. The [benchmark](BENCHMARK.md) includes per-trial timings, input and publication counts, hardware and replication steps.
+The [milestone 10 rerun](BENCHMARK.md#milestone-10-verification) took a median of 0.765 seconds inside the pipeline and 3.055 seconds including Compose. In the earlier performance benchmark, the median unchanged sync fell from **13.273 s to 2.830 s** including Compose startup. The initial load now refreshes PostgreSQL statistics before the mart checks. The [benchmark](BENCHMARK.md) includes per-trial timings, input and publication counts, hardware and replication steps.
 
 This exercise uses a mock API and generated refunds. Reports reflect the latest known refunds, so a prior paid cohort can change. Reproducing a previously closed reporting period would require snapshots by publication.
