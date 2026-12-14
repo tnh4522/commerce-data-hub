@@ -1,5 +1,29 @@
 # Sync benchmark on PostgreSQL 17
 
+## Milestone 15 verification
+
+On 15 December 2026, a clean checkout of [4de155a](https://github.com/tnh4522/commerce-data-hub/commit/4de155aa799ba56bb0e06e191a0e22238ae762b9) completed [nine measurements](benchmarks/m15.csv). **Every second sync read 903 refunds and returned `new_raw=0`** with no writes to staging and unchanged net sales. All nine acceptance checks required a current snapshot. Five late refunds reduced net sales by USD 198.50 in each trial.
+
+Startup took **6.269 seconds** from invoking `docker compose up -d --wait postgres mock-api` until both services were healthy. This was one observation with images already built, a new project and an empty PostgreSQL volume. The following times exclude that startup.
+
+| Step | Pipeline seconds, median (range) | Compose seconds, median (range) | New raw | Net sales (USD) |
+|---|---:|---:|---:|---:|
+| Full load | 11.028 (10.366–11.943) | 13.475 (13.396–14.801) | 10,903 | 862,700.00 |
+| Unchanged | 1.062 (1.030–1.183) | 3.769 (3.366–3.997) | 0 | 862,700.00 |
+| Five late refunds | 0.962 (0.905–1.423) | 3.455 (3.061–4.041) | 5 | 862,501.50 |
+
+Each trial used a new database, a fresh private copy of the same verified export and the same running mock API. OS and server caches were left warm. Both sync timers exclude input validation, database creation, late-refund generation and acceptance checks. The [Metabase recovery exercise](RECOVERY.md) and local test suites had finished before timing. Other existing Docker services were left running. These three samples per step describe local variation. No query or pipeline tuning was applied.
+
+The Windows host ran Python 3.14.5, Docker Engine 29.6.2 and Compose 5.3.1 with 8 CPUs and 7.67 GiB of Docker memory. The pipeline image used CPython 3.12.16, psycopg and psycopg-binary 3.3.10, and typing_extensions 4.16.0. The image references below record what the local runs used. Recheck them when reproducing the experiment because Python and PostgreSQL tags can move.
+
+| Image | Resolved digest |
+|---|---|
+| `python:3.12-slim` | `sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016` |
+| `postgres:17` (17.12) | `sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9` |
+| `metabase/metabase:v0.65.9.4` (recovery only) | `sha256:01a2ae58116243d53aec7989cc51f8d650582ea4c8a9104320f9e3ad2201a031` |
+
+## Earlier results
+
 On 14 December 2026, the median time for an unchanged sync fell from **13.273 s to 2.830 s** including Docker Compose. The same 903 refund rows were read in both versions. Neither rerun wrote a new version or changed net sales.
 
 ## Milestone 10 verification
@@ -47,19 +71,36 @@ The [pipeline](../commerce_hub/pipeline.py) now runs `ANALYZE stg.orders, stg.or
 
 ## Reproduce the experiment
 
-Use a new checkout in a fresh PowerShell session on Windows with Docker Compose, Python 3.12 and the repository defaults. Keep existing project data and database settings separate. The script expects the September–November 2026 snapshot to be entirely outside the 48-hour lookback. Use synchronized host and Docker clocks.
+Use a new checkout in a fresh PowerShell session on Windows with Docker Compose, Python 3.12 or 3.14 on the host and the repository defaults. The pipeline runs on Python 3.12 inside Docker. Keep existing project data and database settings separate. The script expects the September–November 2026 snapshot to be entirely outside the 48-hour lookback. Use synchronized host and Docker clocks.
 
 ```powershell
 $env:COMPOSE_PROJECT_NAME = 'hubbench' + [guid]::NewGuid().ToString('N')
 $env:COMPOSE_FILE = 'docker-compose.yml;scripts/benchmark.compose.yml'
+git rev-parse HEAD
+git status --porcelain
 python -m commerce_hub generate --data-dir data --orders 10000 --seed 20261213
+if ($LASTEXITCODE) { throw 'Generation failed' }
+python -c "from scripts.benchmark import verify_seed; from pathlib import Path; verify_seed(Path('data'))"
+if ($LASTEXITCODE) { throw 'Invalid source' }
 docker compose build pipeline mock-api
+if ($LASTEXITCODE) { throw 'Build failed' }
+$timer = [Diagnostics.Stopwatch]::StartNew()
 docker compose up -d --wait postgres mock-api
+$timer.Stop()
+if ($LASTEXITCODE) { throw 'Startup failed' }
+$timer.Elapsed.TotalSeconds
 python scripts/benchmark.py
 ```
 
-The [runner](../scripts/benchmark.py) creates three uniquely named databases as `hub_admin` and mounts a temporary source copy for each trial. It appends five refunds with seed `9999` and waits two seconds because the publication cutoff is exclusive. The runner now calls `check --acceptance --require-current --json`, reads `db_totals`, checks row counts and compares the published net with the **whole** manifest. Pending rows stop the benchmark even when the checkpoint totals match.
+Before opening the CSV and again on each private copy before `createdb`, the [runner](../scripts/benchmark.py) checks seed 20261213, 10,000 orders, 903 refunds and 86,270,000 net cents. It verifies the two SHA-256 values below after converting CRLF to LF. The manifest timestamp varies on every export. A late-refund append removes the original seed marker. Regenerate old exports in an empty directory.
 
-Expect nine rows in `measurements.csv` plus a header. Save that file before repeating. To measure the baseline, copy the same runner and [Compose override](../scripts/benchmark.compose.yml) into a clean checkout of `8e2bf7d` and repeat with a new project name.
+| Seed file | SHA-256 |
+|---|---|
+| `orders.json` | `328350f31643548a6a522063a245176d5341dbc3fd34a1c4418925bad2d8f08a` |
+| `refunds.csv` | `4b69cb4848721db13746d4caa1f3e8e1077f4ef19ef68646e7625414dfdf1aa1` |
+
+The runner creates three uniquely named databases as `hub_admin` and mounts a temporary source copy for each trial. It appends five refunds with seed `9999` and waits two seconds because the publication cutoff is exclusive. The runner now calls `check --acceptance --require-current --json`, reads `db_totals`, checks row counts and compares the published net with the **whole** manifest. Pending rows stop the benchmark even when the checkpoint totals match.
+
+Expect nine rows in `measurements.csv` plus a header. Save that file before repeating. To reproduce the original baseline, copy the [historical runner](https://github.com/tnh4522/commerce-data-hub/blob/f89a6eb4aaab6cc5783842eb1207d9ea942b6f82/scripts/benchmark.py) and [Compose override](../scripts/benchmark.compose.yml) into a clean checkout of `8e2bf7d`. That revision predates the seed marker and JSON checks.
 
 When finished, confirm `docker compose ps` lists only this disposable project. Run `docker compose down --volumes` in that same session to discard its databases, then close the session.

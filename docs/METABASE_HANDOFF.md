@@ -19,6 +19,8 @@ pwsh -NoProfile -File ./scripts/demo.ps1
 3. Dùng kết nối demo 10.000 đơn riêng, vẫn qua `hub_reader`. Sau khi từ chối lô lỗi, chạy provision hai lần trên bộ sưu tập hiện có. Kiểm tra ba báo cáo và các giá trị trên thẻ vận hành.
 4. Trở lại CSV hợp lệ, xác nhận lượt 5 rồi dừng và bật lại PostgreSQL, mock API, Metabase và database ứng dụng. Kiểm tra lại ID và truy vấn cả 14 thẻ đã lưu, bỏ qua cache. Không chạy lại provision sau khi khởi động.
 
+Để kiểm tra khả năng khôi phục cả khi mất volume, chạy [diễn tập phục hồi](RECOVERY.md) với `-Recovery`. Bước này kiểm tra ID và truy vấn qua API trên bản sao trước mọi lần provision mới.
+
 ## Đọc tab Data Operations
 
 Khi nâng cấp, sao lưu database ứng dụng và tạo bản sao riêng cho dashboard tùy chỉnh. Dựng lại image rồi chạy `sync` trước khi chạy `python dashboard/provision.py`. Bước khởi tạo schema tạo hoặc làm mới view `ops.quality_checks_v1` từ [bộ tên kiểm định của Python](../commerce_hub/quality.py). Các lượt cũ giữ nguyên kết quả đã lưu. Dashboard chỉ đối chiếu bằng chứng có sẵn với bộ tên v1, không chạy lại SQL trên dữ liệu quá khứ.

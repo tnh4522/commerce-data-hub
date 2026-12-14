@@ -28,6 +28,8 @@ Từ thư mục gốc, dùng Docker Compose hỗ trợ `!reset` và `!override`.
 pwsh -NoProfile -File ./scripts/demo.ps1
 ```
 
+Thêm `-Recovery` để [diễn tập phục hồi từ bản sao](docs/RECOVERY.md) sau bước khởi động lại. Script kiểm tra bản sao hỏng, khôi phục hai database và bộ nguồn vào dự án thứ hai, rồi đối chiếu lịch sử, số cent và 14 thẻ qua API. Chế độ này chạy tự động và không dùng chung với `-Interactive`.
+
 [Script](scripts/demo.ps1) tạo thư mục tạm, cấu hình từ `.env.example`, dữ liệu mẫu, tên dự án Compose và volume riêng. PostgreSQL và mock API chỉ dùng mạng nội bộ. Docker cấp cổng Metabase trên `127.0.0.1`. Python chạy bên trong container. Chế độ mặc định tạo tài khoản quản trị dùng một lần trên Metabase trống và chạy [kiểm thử API](tests/metabase_demo.py) qua `hub_reader`. Script dựng dashboard hai lần, kiểm tra ba lựa chọn kênh và ngày trống trên fixture ba đơn, rồi kiểm tra cùng dashboard với 10.000 đơn.
 
 Sau khi nạp, chạy lại và thêm 5 khoản hoàn, lô lỗi ở lượt 4 phải giữ nguyên lượt 3 với cùng `upper` và 86.250.150 cent. Dùng lại CSV hợp lệ sẽ công bố lượt 5. Script dừng, khởi động lại các dịch vụ và đọc lại dashboard mà không dựng lại. Xem [quy trình bàn giao và phục hồi](docs/METABASE_HANDOFF.md). Bài kiểm thử Metabase chạy theo yêu cầu để giữ hai job CI trên mỗi PR.
@@ -37,6 +39,8 @@ Thêm `-Interactive` để chuyển sang chế độ thủ công, dừng sau t�
 ## Chạy nhanh trên máy sạch
 
 Dùng Python 3.12 và Docker Compose trong một checkout mới, với tên dự án Compose riêng và các cổng 5432, 8080, 3000 còn trống. Các lệnh dưới đây tạo `.env` và ghi dữ liệu mẫu vào `data/`. Nếu đã có cấu hình hoặc dữ liệu riêng, hãy giữ nguyên chúng và dùng thư mục khác cho demo.
+
+Compose mặc định chỉ mở ba cổng trên `127.0.0.1`. Các giá trị trong `.env.example` dùng cho demo cục bộ. [Danh sách tệp cho phép khi build](.dockerignore) loại dữ liệu phát sinh, `.env`, bản sao lưu và log khỏi ngữ cảnh build.
 
 ### 1. Sinh dữ liệu 10.000 đơn hàng
 
@@ -176,6 +180,8 @@ Chỉ một lượt đồng bộ được giữ khóa ghi từ trước khi kh�
 
 [Workflow GitHub Actions](.github/workflows/tests.yml) chạy hai job độc lập cho mỗi pull request. Job unit dùng Python 3.12. Job tích hợp dựng PostgreSQL 17 mới, kiểm tra đường từ chối reset, chạy toàn bộ vòng đời đồng bộ trên fixture ba đơn và nghiệm thu 10.000 đơn. Lỗi kết nối làm job tích hợp thất bại.
 
+[Trình chạy test](tests/run_suite.py) tìm các module `test_*.py` trong `tests/` và thư mục con. Đặt tên `test_integration*.py` cho bài cần PostgreSQL. Các module còn lại chạy ở job unit. Job tích hợp luôn gọi riêng `tests.check_reset_guard` trước các module tích hợp.
+
 **Database dành cho test.** Bài lifecycle đọc `current_database()` ngay trên kết nối sắp reset. Nếu tên chính xác là `commerce_test`, bài test xóa bốn schema `mart`, `stg`, `raw`, `ops` rồi dựng lại chúng. Hãy dùng một `commerce_test` dành riêng cho kiểm thử. Trong CI, tài khoản `commerce_ci` có quyền tạo schema trong `commerce_test` và chỉ được đọc bảng đánh dấu trong database thử thứ hai, `commerce_reset_probe`.
 
 ### Chạy hai job tương đương CI trên máy cá nhân
@@ -184,7 +190,7 @@ Từ thư mục gốc, dùng Python 3.12 để cài dependency và chạy unit t
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m unittest -v tests.test_core tests.test_generate tests.test_dataset_files tests.test_http_client
+python -m tests.run_suite unit
 ```
 
 Để chạy cả bài bảo vệ reset và bài lifecycle, mở một phiên PowerShell ở thư mục gốc. Tạo PostgreSQL 17 dùng một lần trên cổng local 55432.
@@ -203,7 +209,7 @@ docker exec commerce-pr-db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f
 docker cp tests/ci_databases.sql commerce-pr-db:/tmp/ci_databases.sql
 docker exec commerce-pr-db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/ci_databases.sql
 $env:TEST_DATABASE_URL = 'postgresql://commerce_ci:ci-test@127.0.0.1:55432/commerce_test'
-python -m unittest -v tests.check_reset_guard tests.test_integration_db
+python -m tests.run_suite integration
 ```
 
 Kiểm tra tất cả các bài báo `ok`, sau đó dừng container dùng một lần và đóng phiên PowerShell.
