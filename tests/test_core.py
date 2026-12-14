@@ -15,6 +15,7 @@ from commerce_hub.core import (
     compute_reference_metrics,
     normalize_order,
     normalize_refund,
+    require_int,
     select_latest_orders,
     select_latest_refunds,
 )
@@ -24,6 +25,18 @@ SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 
 class CoreContractTests(unittest.TestCase):
+    def test_strict_integer_strings_preserve_validation_context(self) -> None:
+        def amount(value):
+            return require_int(value, field_name="amount_cents", entity_type="refund", entity_id="REF1")
+
+        self.assertEqual(amount(" 0012 "), 12)
+        self.assertEqual(amount(0), 0)
+        for invalid in ("--5", "-", "²", "5.0", "1_000", "+5", "9" * 5000, True, 1.5):
+            with self.subTest(value=str(invalid)[:10]):
+                with self.assertRaisesRegex(ValidationError, "amount_cents") as caught:
+                    amount(invalid)
+                self.assertEqual((caught.exception.entity_type, caught.exception.entity_id), ("refund", "REF1"))
+
     def test_payment_must_be_known_by_the_update_time(self) -> None:
         order = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))[0]
         order["paid_at"] = "2026-09-30T17:05:00+07:00"

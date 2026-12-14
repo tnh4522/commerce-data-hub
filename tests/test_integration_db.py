@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -475,6 +476,70 @@ class DatabaseIntegrationTests(unittest.TestCase):
             result = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             self.assertEqual((result.orders_fetched, result.refunds_fetched), (0, 0))
             self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 4200)
+
+    def test_conflicting_502_row_snapshot_preserves_publication_and_recovers(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        template = json.loads(path.read_text(encoding="utf-8"))[0]
+        refunds = self.tmp_dir / "refunds.csv"
+        refunds.write_text(refunds.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+        rows = []
+        for number in range(1, 502):
+            row = deepcopy(template)
+            row["order_id"] = f"O{number:04d}"
+            row["items"][0]["item_id"] = f"I{number:04d}"
+            rows.append(row)
+        path.write_text(json.dumps(rows[:10]), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        changed = deepcopy(rows[499])
+        changed["items"][0]["unit_price_cents"] += 50
+        changed["total_cents"] += 100
+        changed["customer_id"] = "private-marker"
+        for prior_runs, index in enumerate((499, 500), start=1):
+            bad = rows.copy()
+            bad.insert(index, changed)
+            path.write_text(json.dumps(bad), encoding="utf-8")
+            with _ApiServerContext(path) as api:
+                # Creating the API alone cannot create a sync or move the checkpoint.
+                with psycopg.connect(self.db_url) as conn:
+                    count, = conn.execute("SELECT count(*) FROM ops.pipeline_runs").fetchone()
+                    self.assertEqual(count, prior_runs)
+                self._assert_failed_sync(api, "VERSION_CONFLICT", full=True)
+            report = run_check(self.db_url)
+            self.assertEqual((report["run_id"], report["db_totals"]["net_sales_cents"]), (first.run_id, 18000))
+            with psycopg.connect(self.db_url) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM raw.records").fetchone(), (10,))
+                source, oid, reason = conn.execute(
+                    "SELECT source_type, source_id, error_message FROM ops.quarantine ORDER BY run_id DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual((source, oid), ("order", "O0500"))
+                self.assertNotIn("private-marker", reason)
+
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
+            self.assertEqual((fixed.orders_fetched, fixed.orders_published, fixed.new_raw_versions), (501, 491, 491))
+            rerun = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
+            self.assertEqual((rerun.orders_published, rerun.new_raw_versions), (0, 0))
+        report = run_check(self.db_url, data_dir=self.tmp_dir)
+        self.assertEqual(report["snapshot_status"], "CURRENT")
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 901800)
+
+    def test_invalid_integer_is_quarantined_with_refund_id_and_field(self) -> None:
+        path = self.tmp_dir / "refunds.csv"
+        original = path.read_text(encoding="utf-8")
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            path.write_text(original.replace(",600,", ",--5,"), encoding="utf-8")
+            self._assert_failed_sync(api, "VALIDATION_ERROR")
+            with psycopg.connect(self.db_url) as conn:
+                source, rid, error = conn.execute(
+                    "SELECT source_type, source_id, error_message FROM ops.quarantine"
+                ).fetchone()
+                self.assertEqual((source, rid), ("refund", "REF000001"))
+                self.assertIn("amount_cents", error)
+            path.write_text(original, encoding="utf-8")
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
 
     def test_item_id_cannot_be_reused_by_another_order(self) -> None:
         path = self.tmp_dir / "orders.json"

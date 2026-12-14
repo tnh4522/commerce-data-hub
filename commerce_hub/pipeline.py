@@ -28,7 +28,8 @@ from commerce_hub.core import (
     validate_refunds_against_orders,
 )
 from commerce_hub.history import check_history, record_publication
-from commerce_hub.http_client import InvalidOrderTimestamp, OrdersApiClient
+from commerce_hub.http_client import OrdersApiClient
+from commerce_hub.orders_contract import InvalidOrderTimestamp, SnapshotError
 from commerce_hub.quality import QualityContractError, read_quality_checks
 from commerce_hub.reconciliation import reconcile
 
@@ -538,7 +539,11 @@ def run_sync(
                 source_type = exc.entity_type or source_type
                 source_id = exc.entity_id or source_id
             elif isinstance(exc, InvalidOrderTimestamp):
-                source_type, source_id = "order", exc.order["order_id"].strip()
+                source_type, source_id = "order", exc.order_id
+            elif isinstance(exc, SnapshotError):
+                error_code = exc.code
+                source_type = "order" if exc.order_id else "batch"
+                source_id = exc.order_id or "orders.json"
             elif isinstance(exc, QualityContractError):
                 source_id = "quality_checks"
                 error_code = "QUALITY_CONTRACT_ERROR"

@@ -139,7 +139,17 @@ Xác nhận `run_id=5`, `snapshot=CURRENT` và doanh số ròng vẫn là 86.250
 2. Nếu cả hai bản cũ trong `.commerce-hub-write/previous/` còn đầy đủ, lấy chúng cùng `orders.json` gốc sang thư mục trống để kiểm tra. Khi khởi tạo mới bị ngắt hoặc bản sao chưa đủ, tạo bộ mẫu ở thư mục mới hoặc dùng bản sao lưu đã biết. Không ghép CSV và manifest khác lượt.
 3. Chỉ đưa bộ đã đối chiếu vào sử dụng sau khi xử lý thư mục ghi dở. Nếu thay snapshot đơn hàng, khởi động lại mock API. Chạy `sync` rồi `check --acceptance` cho bộ 10.000 đơn. Kiểm tra các ID hoàn trước khi thêm lại để tránh nhân đôi.
 
-Mock API đọc `data/orders.json` một lần khi khởi động. Nếu thiếu tệp lúc khởi động, cả `/health` và `/orders` trả HTTP 503. Sau khi khôi phục hoặc thay snapshot, chạy `docker compose restart mock-api`. Dùng `sync --full` nếu cần đọc lại các đơn cũ hơn cửa sổ 48 giờ.
+**Kiểm tra snapshot trước khi phân trang.** Mock API đọc toàn bộ `data/orders.json` một lần khi khởi động. Mỗi `order_id` chỉ được có một dòng hiện hành trong tệp, kể cả khi các dòng thuộc hai cửa sổ đồng bộ khác nhau. API sắp xếp và client kiểm tra thứ tự theo `(updated_at quy về UTC, order_id bỏ khoảng trắng hai đầu)`. Timestamp phải có múi giờ. Việc chuẩn hóa khóa giữ nguyên nội dung gốc để tính hash.
+
+Nếu thiếu tệp, cả `/health` và `/orders` trả HTTP 503. Nếu snapshot vi phạm quy tắc dưới đây, `/health` trả 503 và `/orders` trả 422 ngay từ trang đầu. Dùng `curl -i http://localhost:8080/health` để xem `code`, `field` và `order_id` (có thể là `null`).
+
+| Mã lỗi snapshot | Nguyên nhân |
+|---|---|
+| `INVALID_SNAPSHOT` | JSON lỗi, cấu trúc mảng hoặc dòng sai, ID không phải chuỗi có nội dung, hoặc `updated_at` không hợp lệ. |
+| `DUPLICATE_ORDER_ID` | ID lặp với nội dung giống nhau hoặc với hai thời điểm cập nhật khác nhau. |
+| `VERSION_CONFLICT` | Cùng ID và cùng thời điểm UTC nhưng hash của hai payload gốc khác nhau. |
+
+Khởi động mock API chưa tạo lượt đồng bộ. Nếu `sync` đã tạo lượt và nhận lỗi 422 nêu trên, tra mã lỗi trong `ops.quarantine`. Cách ly tệp lỗi, đối chiếu với nguồn để giữ đúng một bản hiện hành cho mỗi ID, rồi chạy `docker compose restart mock-api`. Khi `/health` trả 200, chạy `sync` rồi `check`. Dùng `sync --full` nếu cần đọc lại các đơn cũ hơn cửa sổ 48 giờ. Với API bên ngoài, client kiểm tra các trang nhận được. Để phát hiện dòng bị nhà cung cấp bỏ qua, cần thêm tổng số dòng hoặc bằng chứng đối chiếu snapshot từ nguồn.
 
 Mỗi lần đồng bộ đọc lại `refunds.csv`. Tệp cần có đủ tám cột như [CSV mẫu](fixtures/three_orders_refunds.csv), mỗi cột xuất hiện đúng một lần. Tệp chỉ có tiêu đề hợp lệ và snapshot đơn hàng `[]` đều được chấp nhận. Nếu thiếu CSV hoặc sai cấu trúc, hãy sửa nguồn rồi chạy lại `sync`.
 
@@ -154,6 +164,7 @@ Nếu có dòng vi phạm, đối chiếu với nguồn và yêu cầu bản s�
 | Mã lỗi khi đồng bộ | Cách kiểm tra và phục hồi |
 |---|---|
 | `WINDOW_ERROR` | So sánh `upper` và `last_successful_upper` trong log, kiểm tra đồng hồ trước khi chạy lại. Cả nạp đủ và tăng dần đều từ chối mốc lùi. Có thể chạy lại cùng giây. |
+| `VALIDATION_ERROR` | Tra ID và trường lỗi trong `ops.quarantine`. Ví dụ, sửa giá trị `--5` ở cột `amount_cents` theo chứng từ hoàn tiền rồi chạy lại. |
 | `EXTRACT_ERROR` | Kiểm tra nguồn và phân trang. API phải trả đơn trong `[lower, upper)`, tăng nghiêm ngặt theo `(updated_at, order_id)` xuyên suốt các trang. Mỗi trang có `next_cursor` dạng chuỗi không rỗng hoặc `null` cho trang cuối. |
 | `QUALITY_CONTRACT_ERROR` | So khớp [truy vấn SQL](sql/003_quality_checks.sql) với [bộ tên v1](commerce_hub/quality.py). Cả `sync` và `check` yêu cầu đủ 14 tên duy nhất, mô tả hợp lệ và `passed` đúng khi số lỗi bằng 0. |
 | `QUALITY_CHECK_FAILED` | Bộ kết quả hợp lệ nhưng dữ liệu không đạt. Xem `check_name` và `failed_count` trong `ops.quality_results` theo `run_id`, sửa nguồn và chạy lại. |

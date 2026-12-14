@@ -8,6 +8,8 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path
@@ -15,6 +17,33 @@ from typing import Any
 
 from commerce_hub.http_client import ApiContractError, ApiRetryExhaustedError, OrdersApiClient
 from commerce_hub.mock_api import create_server
+
+
+@contextmanager
+def _serve_snapshot(content: str):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "orders.json"
+        path.write_text(content, encoding="utf-8")
+        with create_server("127.0.0.1", 0, path) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            try:
+                yield f"http://127.0.0.1:{server.server_address[1]}"
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+PAGE_SIZES = (1, 2, 499, 500, 501)
+LOWER = datetime(2026, 10, 1, tzinfo=timezone.utc)
+UPPER = datetime(2026, 10, 2, tzinfo=timezone.utc)
+
+
+def _same_instant_orders():
+    return [
+        {"order_id": f"O{i:04d}", "updated_at": "2026-10-01T00:00:00Z" if i % 2 else "2026-10-01T07:00:00+07:00"}
+        for i in range(1, 502)
+    ]
 
 
 class _FakeResponse:
@@ -34,6 +63,58 @@ class _FakeResponse:
 
 
 class HttpClientTests(unittest.TestCase):
+    def test_501_normalized_keys_paginate_without_losing_or_rewriting_rows(self) -> None:
+        rows = _same_instant_orders()
+        rows[499]["order_id"] = " O0500 "
+        with _serve_snapshot(json.dumps(list(reversed(rows)))) as url:
+            client = OrdersApiClient(url)
+            for size in PAGE_SIZES:
+                with self.subTest(size=size):
+                    fetched = client.fetch_orders(lower=LOWER, upper=UPPER, page_size=size)
+                    self.assertEqual(fetched, rows)
+
+    def test_boundary_conflicts_rejected_before_any_page_in_both_orders(self) -> None:
+        rows = _same_instant_orders()
+        changed = dict(rows[499], amount_cents=100, customer_id="private-marker")
+        for pair in ([changed, rows[499]], [rows[499], changed]):
+            with _serve_snapshot(json.dumps(rows[:499] + pair + rows[500:])) as url:
+                for size in PAGE_SIZES:
+                    with self.subTest(size=size, changed_first=pair[0] is changed):
+                        with self.assertRaises(urllib.error.HTTPError) as err:
+                            urllib.request.urlopen(f"{url}/orders?limit={size}", timeout=5)
+                        with err.exception as response:
+                            self.assertEqual(response.code, 422)
+                            body = json.load(response)
+                        self.assertEqual(body["code"], "VERSION_CONFLICT")
+                        self.assertEqual(body["order_id"], "O0500")
+                        self.assertNotIn("private-marker", str(body))
+
+    def test_snapshot_rejection_codes_and_unhealthy_status(self) -> None:
+        row = {"order_id": "A", "updated_at": "2026-10-01T00:00:00Z"}
+        cases = [
+            ("{", "INVALID_SNAPSHOT", None),
+            ("{}", "INVALID_SNAPSHOT", None),
+            ("[null]", "INVALID_SNAPSHOT", None),
+            (json.dumps([dict(row, order_id=123)]), "INVALID_SNAPSHOT", None),
+            (json.dumps([dict(row, updated_at="2026-10-01T00:00:00")]), "INVALID_SNAPSHOT", "A"),
+            (json.dumps([dict(row, updated_at="0001-01-01T00:00:00+07:00")]), "INVALID_SNAPSHOT", "A"),
+            (json.dumps([row, row]), "DUPLICATE_ORDER_ID", "A"),
+            (json.dumps([row, dict(row, updated_at="2026-10-03T00:00:00Z")]), "DUPLICATE_ORDER_ID", "A"),
+            (json.dumps([row, dict(row, order_id=" A ", updated_at="2026-10-01T07:00:00+07:00")]),
+             "VERSION_CONFLICT", "A"),
+        ]
+        for content, code, oid in cases:
+            with self.subTest(content=content), _serve_snapshot(content) as url:
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(url + "/health", timeout=5)
+                with err.exception as response:
+                    self.assertEqual(response.code, 503)
+                    body = json.load(response)
+                self.assertEqual((body["code"], body["order_id"]), (code, oid))
+                client = OrdersApiClient(url, sleep_fn=lambda _: self.fail("Retried invalid snapshot"))
+                with self.assertRaisesRegex(ApiContractError, code):
+                    client.fetch_orders(lower=LOWER, upper=UPPER)
+
     def _pages(self, *pages):
         responses = iter(pages)
         client = OrdersApiClient("http://example.invalid", opener=lambda *a, **kw: _FakeResponse(next(responses)))
@@ -79,25 +160,27 @@ class HttpClientTests(unittest.TestCase):
             }
             for i in range(1, 26)
         ]
-        with tempfile.TemporaryDirectory() as tmp:
-            orders_path = Path(tmp) / "orders.json"
-            orders_path.write_text(json.dumps(orders), encoding="utf-8")
-            server = create_server("127.0.0.1", 0, orders_path)
-            port = server.server_address[1]
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                client = OrdersApiClient(f"http://127.0.0.1:{port}")
-                fetched = client.fetch_orders(
-                    lower=datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc),
-                    upper=datetime(2026, 10, 2, 0, 0, 0, tzinfo=timezone.utc),
-                    page_size=7,
-                )
-                self.assertEqual(len(fetched), 25)
-                self.assertEqual({o["order_id"] for o in fetched}, {f"ORD{i:04d}" for i in range(1, 26)})
-            finally:
-                server.shutdown()
-                server.server_close()
+        with _serve_snapshot(json.dumps(orders)) as url:
+            fetched = OrdersApiClient(url).fetch_orders(lower=LOWER, upper=UPPER, page_size=7)
+            self.assertEqual(fetched, orders)
+
+    def test_invalid_cursor_and_naive_window_return_bad_request(self) -> None:
+        with _serve_snapshot("[]") as url:
+            for query in ("cursor=e30=", "cursor=abc", "upper=2026-10-02T00:00:00"):
+                with self.subTest(query=query):
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(f"{url}/orders?{query}", timeout=5)
+                    with err.exception as response:
+                        self.assertEqual(response.code, 400)
+
+    def test_unknown_422_response_is_not_exposed_or_retried(self) -> None:
+        def reject(req, **kwargs):
+            raise urllib.error.HTTPError(req.full_url, 422, "Rejected", Message(), io.BytesIO(b"private-marker"))
+
+        client = OrdersApiClient("http://example.invalid", opener=reject, sleep_fn=lambda _: self.fail("retry"))
+        with self.assertRaisesRegex(ApiContractError, "HTTP 422") as caught:
+            client.fetch_orders(lower=LOWER, upper=UPPER)
+        self.assertNotIn("private-marker", str(caught.exception))
 
     def test_retry_on_429_with_retry_after_then_success(self) -> None:
         sleeps: list[float] = []

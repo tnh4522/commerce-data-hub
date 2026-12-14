@@ -4,22 +4,19 @@ from __future__ import annotations
 
 import base64
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from commerce_hub.core import canonical_payload_hash, parse_utc_timestamp
+from commerce_hub.orders_contract import ApiContractError, InvalidOrderTimestamp, SnapshotError, order_key
+
 
 def _parse_iso(value: str) -> datetime:
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    dt = datetime.fromisoformat(text)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return parse_utc_timestamp(value, field_name="timestamp", entity_type="query", entity_id="orders")
 
 
 def encode_cursor(updated_at: str, order_id: str) -> str:
@@ -30,7 +27,10 @@ def encode_cursor(updated_at: str, order_id: str) -> str:
 def decode_cursor(cursor: str) -> tuple[datetime, str]:
     raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
     data = json.loads(raw)
-    return _parse_iso(data["updated_at"]), str(data["order_id"])
+    try:
+        return order_key(data)
+    except ApiContractError as exc:
+        raise ValueError("Invalid orders cursor") from exc
 
 
 class OrdersSnapshotStore:
@@ -38,17 +38,35 @@ class OrdersSnapshotStore:
 
     def __init__(self, orders: list[dict[str, Any]]) -> None:
         indexed: list[tuple[datetime, str, dict[str, Any]]] = []
+        if not isinstance(orders, list):
+            raise SnapshotError("INVALID_SNAPSHOT")
+        # A repeated key can disappear behind a keyset cursor. Validate the
+        # entire snapshot, including rows outside the current request window.
+        seen: dict[str, tuple[datetime, dict[str, Any]]] = {}
         for order in orders:
-            dt = _parse_iso(order["updated_at"])
-            indexed.append((dt, str(order["order_id"]), order))
+            try:
+                dt, oid = order_key(order)
+            except InvalidOrderTimestamp as exc:
+                raise SnapshotError("INVALID_SNAPSHOT", exc.order_id, "updated_at") from exc
+            except ApiContractError as exc:
+                field = "order_id" if isinstance(order, dict) else "orders.json"
+                raise SnapshotError("INVALID_SNAPSHOT", field=field) from exc
+            if oid in seen:
+                previous_dt, previous = seen[oid]
+                if dt == previous_dt and canonical_payload_hash(order) != canonical_payload_hash(previous):
+                    raise SnapshotError("VERSION_CONFLICT", oid, "updated_at")
+                raise SnapshotError("DUPLICATE_ORDER_ID", oid, "order_id")
+            seen[oid] = dt, order
+            indexed.append((dt, oid, order))
         indexed.sort(key=lambda item: (item[0], item[1]))
         self._items = indexed
 
     @classmethod
     def from_file(cls, path: Path) -> "OrdersSnapshotStore":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, list):
-            raise ValueError("Orders snapshot must be a JSON array")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise SnapshotError("INVALID_SNAPSHOT") from exc
         return cls(data)
 
     @property
@@ -93,7 +111,7 @@ class OrdersSnapshotStore:
         return matched, next_cursor
 
 
-def make_handler(store: OrdersSnapshotStore | None) -> type[BaseHTTPRequestHandler]:
+def make_handler(store: OrdersSnapshotStore | None, problem: dict[str, Any] | None = None) -> type[BaseHTTPRequestHandler]:
     class MockOrdersHandler(BaseHTTPRequestHandler):
         server_version = "CommerceMockAPI/0.1"
 
@@ -116,6 +134,10 @@ def make_handler(store: OrdersSnapshotStore | None) -> type[BaseHTTPRequestHandl
             if parsed.path not in {"/health", "/orders"}:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                 return
+            if problem is not None:
+                status = HTTPStatus.SERVICE_UNAVAILABLE if parsed.path == "/health" else HTTPStatus.UNPROCESSABLE_ENTITY
+                self._send_json(status, problem)
+                return
             if store is None:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Missing orders.json; restart after restoring it"})
                 return
@@ -131,11 +153,10 @@ def make_handler(store: OrdersSnapshotStore | None) -> type[BaseHTTPRequestHandl
                 limit_raw = int(params["limit"][0]) if "limit" in params else 500
                 if limit_raw < 1 or limit_raw > 5000:
                     raise ValueError("limit must be between 1 and 5000")
-            except (ValueError, KeyError, json.JSONDecodeError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                orders, next_cursor = store.query(lower=lower, upper=upper, cursor=cursor, limit=limit_raw)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid window, cursor or limit"})
                 return
-
-            orders, next_cursor = store.query(lower=lower, upper=upper, cursor=cursor, limit=limit_raw)
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -149,10 +170,11 @@ def make_handler(store: OrdersSnapshotStore | None) -> type[BaseHTTPRequestHandl
 
 def create_server(host: str, port: int, orders_path: Path) -> ThreadingHTTPServer:
     try:
-        store = OrdersSnapshotStore.from_file(orders_path)
+        handler = make_handler(OrdersSnapshotStore.from_file(orders_path))
     except FileNotFoundError:
-        store = None
-    handler = make_handler(store)
+        handler = make_handler(None)
+    except SnapshotError as exc:
+        handler = make_handler(None, exc.as_dict())
     return ThreadingHTTPServer((host, port), handler)
 
 
