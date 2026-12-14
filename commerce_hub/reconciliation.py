@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from psycopg import Cursor
+from psycopg.errors import InsufficientPrivilege, InvalidSchemaName, UndefinedTable
 
 from commerce_hub.core import (
     NormalizedOrder,
@@ -24,6 +25,7 @@ from commerce_hub.core import (
     select_latest_orders,
     select_latest_refunds,
 )
+from commerce_hub.history import HistoryIssue, history_issues
 
 # None denotes a skipped comparison. An empty list denotes a completed comparison.
 type Sections = dict[str, list[str] | None]
@@ -68,6 +70,28 @@ class Reconciliation:
     scope: str
     sources: dict[str, dict[str, int] | None]
     differences: list[dict[str, str]] = field(default_factory=list)
+    history_status: str = "SKIP"
+    history_issues: list[HistoryIssue] = field(default_factory=list)
+    history_note: str | None = None
+
+    def inspect_history(
+        self, cur: Cursor, orders: list[NormalizedOrder], refunds: list[NormalizedRefund],
+    ) -> None:
+        # A savepoint keeps the read-only KPI snapshot usable for BI readers
+        # without USAGE on raw, and on installations predating migration 004.
+        try:
+            with cur.connection.transaction():
+                self.history_issues.extend(history_issues(cur.connection, orders, refunds, include_legacy=True))
+        except InsufficientPrivilege:
+            self.history_note = "Insufficient privileges to verify publication history"
+        except (UndefinedTable, InvalidSchemaName):
+            self.history_note = "Publication history is unavailable"
+        if any(issue.code != "UNVERIFIED_LEGACY" for issue in self.history_issues):
+            self.history_status = "FAIL"
+        elif self.history_issues or self.history_note or self.sections["orders.json"] or self.sections["refunds.csv"]:
+            self.history_status = "UNKNOWN"
+        else:
+            self.history_status = "PASS"
 
 
 def _compare_versions(
@@ -252,27 +276,40 @@ def reconcile(
             if not isinstance(source, list) or not all(isinstance(order, dict) for order in source):
                 raise ValueError("Expected a JSON array of orders")
             orders = [normalize_order(order) for order in source]
-            eligible_orders = [o for o in orders if o.updated_at < upper]
-            sections["orders.json"] = _compare_versions(
-                report, "orders", select_latest_orders(eligible_orders), len(eligible_orders),
-                [o.order_id for o in orders if o.updated_at >= upper],
-                cur.execute("SELECT order_id AS id, updated_at, payload_hash FROM stg.orders"),
-                upper - lookback, snapshot=snapshot,
-            )
         except (OSError, ValueError) as exc:
             sections["orders.json"] = [str(exc)]
 
     if "refunds.csv" in available:
         try:
             refunds = [normalize_refund(row) for row in read_refunds_csv(data_dir / "refunds.csv")]
-            eligible_refunds = [r for r in refunds if r.updated_at < upper]
+        except (OSError, ValueError, csv.Error) as exc:
+            sections["refunds.csv"] = [str(exc)]
+
+    eligible_orders = [o for o in orders or [] if o.updated_at < upper]
+    eligible_refunds = [r for r in refunds or [] if r.updated_at < upper]
+    if available.intersection(files[:2]):
+        report.inspect_history(cur, eligible_orders, eligible_refunds)
+
+    if orders is not None:
+        try:
+            sections["orders.json"] = _compare_versions(
+                report, "orders", select_latest_orders(eligible_orders), len(eligible_orders),
+                [o.order_id for o in orders if o.updated_at >= upper],
+                cur.execute("SELECT order_id AS id, updated_at, payload_hash FROM stg.orders"),
+                upper - lookback, snapshot=snapshot,
+            )
+        except ValidationError as exc:
+            sections["orders.json"] = [str(exc)]
+
+    if refunds is not None:
+        try:
             sections["refunds.csv"] = _compare_versions(
                 report, "refunds", select_latest_refunds(eligible_refunds), len(eligible_refunds),
                 [r.refund_id for r in refunds if r.updated_at >= upper],
                 cur.execute("SELECT refund_id AS id, updated_at, payload_hash FROM stg.refunds"),
                 upper - lookback, snapshot=snapshot,
             )
-        except (OSError, ValueError, csv.Error) as exc:
+        except ValidationError as exc:
             sections["refunds.csv"] = [str(exc)]
 
     if not snapshot or orders is None or refunds is None:

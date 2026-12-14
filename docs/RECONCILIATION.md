@@ -7,15 +7,35 @@ docker compose run --rm -T pipeline python -m commerce_hub check
 docker compose run --rm -T pipeline python -m commerce_hub check --json
 ```
 
-Hai lệnh trên chỉ đọc. Kết quả gồm `run_id`, mốc loại trừ `window_upper`, thời điểm kiểm tra `checked_at` và hai trạng thái riêng. Mã thoát 0 cho biết các phần thực sự được kiểm tra đều đạt. Muốn xác nhận đã bắt kịp nguồn, kiểm tra thêm `snapshot_status == "CURRENT"`.
+Hai lệnh trên chỉ đọc. Kết quả gồm `run_id`, mốc loại trừ `window_upper`, thời điểm kiểm tra `checked_at` và trạng thái riêng của KPI tại checkpoint, lịch sử công bố và toàn nguồn. Theo mặc định, mã thoát 0 cho biết các phần thực sự được kiểm tra đều đạt. Tác vụ cần xác nhận đã bắt kịp nguồn nên dùng tài khoản pipeline và chạy lệnh sau.
+
+```bash
+docker compose run --rm -T pipeline python -m commerce_hub check --require-current --json
+```
+
+`--require-current` trả mã 1 nếu kiểm tra lỗi hoặc thiếu bằng chứng cho `CURRENT`, kể cả khi có dòng chờ. Kết hợp thêm `--acceptance` để yêu cầu manifest và 10.000 đơn của bộ demo. Dùng chung với `--changes` hoặc `--sql-only` là lỗi tham số (mã 2).
 
 | checkpoint_status | snapshot_status | Diễn giải và xử lý |
 |---|---|---|
 | PASS | CURRENT | Phiên bản đủ điều kiện, tổng tiền và các mart khớp. Không có dòng chờ trong snapshot cung cấp. |
 | PASS | PENDING | Đúng tại checkpoint. Chạy lại `sync` khi mốc chốt vượt các thời điểm đang chờ. |
 | FAIL | DRIFT | Xem `differences`, `failed_checks` và `reconciliation_errors` trước khi đọc bù. |
-| PASS | DRIFT | Đối chiếu tại checkpoint đạt nhưng manifest toàn nguồn có lỗi. Kiểm tra lại bộ tệp. |
+| PASS | DRIFT | KPI hiện hành đúng nhưng lịch sử xung đột hoặc manifest sai. Tra `history_issues` và `reconciliation_errors`. |
+| PASS | UNKNOWN | KPI khớp nhưng thiếu quyền hoặc bằng chứng để xác minh lịch sử. |
 | UNKNOWN | UNKNOWN | Chưa đủ bằng chứng về toàn nguồn. Xem `scope` và các mục `SKIP`. Từng ID đã kiểm vẫn có thể báo lỗi. |
+
+### Lịch sử công bố
+
+`sync` và `check` cùng đối chiếu loại nguồn, ID, thời điểm UTC, hash và chủ dòng hàng trên **tất cả** các bản đủ điều kiện trước khi chọn bản mới nhất. Chỉ bản đã công bố giữ chỗ. Bản từng bị từ chối hay đang chờ có thể được sửa và gửi lại. Xem [quy tắc lịch sử](ACCEPTED_HISTORY.md).
+
+| `history_status` | Ý nghĩa trong phạm vi nguồn đã cung cấp |
+|---|---|
+| `PASS` | Các khóa đủ điều kiện đã được kiểm và không có xung đột đã biết. Với tệp thay đổi hoặc thiếu nguồn, trạng thái toàn nguồn vẫn là `UNKNOWN`. |
+| `FAIL` | `VERSION_CONFLICT` hoặc `ITEM_OWNER_CONFLICT`. Lệnh trả mã 1. Tra `source`, `id`, `updated_at`, `published_run_id` trong `history_issues`. Khi đổi chủ dòng, xem thêm `owner_id` và `claimant_id`. |
+| `UNKNOWN` | Không thể kiểm đủ. Xem `history_note`, lỗi đọc tệp hoặc `UNVERIFIED_LEGACY` cho khóa cũ chưa có bằng chứng công bố. Tài khoản `hub_reader` vẫn đọc được KPI mà không được cấp quyền vào raw. |
+| `SKIP` | Chỉ chạy SQL, chưa có checkpoint hoặc không có tệp nguồn. |
+
+`--acceptance` yêu cầu lịch sử `PASS` và vẫn cho phép `PENDING` nếu các phần khác đạt. Khi gặp bản cũ sai hash, đối chiếu với bản đã công bố và yêu cầu bản sửa có thời điểm mới hơn. Không ghi đè lịch sử.
 
 ### Chọn đúng phạm vi
 
@@ -47,12 +67,13 @@ docker compose run --rm -T pipeline python -m commerce_hub check --json
 
 [Migration 005](../sql/005_reconciliation.sql) tự chạy khi `sync` khởi tạo schema. Hãy sao lưu trước khi nâng cấp. Bộ đếm lịch sử chưa thu thập giữ giá trị NULL. Khi đồng bộ, CSV được đọc toàn bộ nên biết `refunds_pending`. API chỉ trả đơn trong cửa sổ nên cần snapshot để đếm đơn đang chờ.
 
-Dùng `check --record --json` với tài khoản pipeline để lưu tóm tắt cả lần đạt và lần lỗi đối soát. Cờ này thêm một giao dịch ghi riêng sau phần đọc. Mỗi bản ghi gắn với chính lượt và mốc đã kiểm, kể cả khi có lượt mới công bố trong lúc đối soát. Tài khoản `hub_reader` dùng lệnh mặc định hoặc truy vấn sau.
+Dùng `check --record --json` với tài khoản pipeline để lưu tóm tắt cả lần đạt và lần lỗi đối soát. Cờ này thêm một giao dịch ghi riêng sau phần đọc. Mỗi bản ghi gắn với chính lượt và mốc đã kiểm, kể cả khi có lượt mới công bố cùng mốc chốt. Trường `coverage` lưu kết quả lịch sử và điều kiện `require_current` nếu có. Các lần kiểm cũ có thể thiếu hai khóa này. Chi tiết từng ID chỉ có trong báo cáo trả về. Nếu gặp `RECORD_ERROR`, lệnh trả mã 1 và không xác nhận `check_id`. Hãy tra lượt và thời điểm đã kiểm trước khi thử ghi lại. Tài khoản `hub_reader` dùng lệnh mặc định hoặc truy vấn sau.
 
 ```sql
 SELECT r.run_id, r.window_upper, r.orders_published, r.refunds_published,
        r.refunds_pending, c.checked_at, c.scope, c.passed,
-       c.checkpoint_status, c.snapshot_status, c.source_counts
+       c.checkpoint_status, c.snapshot_status, c.coverage->>'history' AS history_status,
+       c.coverage->>'require_current' AS require_current, c.source_counts
 FROM ops.pipeline_runs r
 LEFT JOIN ops.reconciliation_runs c ON c.run_id = r.run_id
 WHERE r.status = 'success'
@@ -61,6 +82,17 @@ LIMIT 20;
 ```
 
 ### Kết quả kiểm chứng
+
+Với seed 20261213, mốc chốt 2026-12-14 00:00 UTC và 10.000 đơn, lượt 1 công bố REF000001 ở 7.600 cent. Lượt 2 cập nhật cùng số tiền. Thêm lại bản cũ đã sửa thành 7.601 cent và tạo lại manifest vẫn cho tổng 86.270.000 cent. Kiểm tra phát hiện xung đột với lượt 1, giữ KPI lượt 2 ở `PASS`, ghi lịch sử `FAIL` và snapshot `DRIFT`. Ca ba đơn với 600 → 700 cent và bản cũ bị sửa thành 800 cent giữ doanh số 4.100 cent.
+
+Trên nguồn sạch ở cùng lượt 2, đo `run_check(acceptance=True)` trên PostgreSQL 17 trong Docker bằng `time.perf_counter()`, bỏ một lượt làm nóng. Đếm câu SELECT qua cursor, không tính lệnh điều khiển giao dịch và thời gian khởi động container.
+
+| Phiên bản | SELECT | Ba lần đo (giây) | Trung vị (giây) |
+|---|---:|---|---:|
+| Mốc 10 (`38cb755`) | 8 | 1,002 · 0,940 · 1,002 | 1,002 |
+| Mốc 12 | 11 | 1,243 · 1,402 · 1,819 | 1,402 |
+
+Ba truy vấn bổ sung kiểm phiên bản, chủ dòng và dữ liệu kế thừa theo lô. Chênh lệch trung vị 0,400 giây trên máy thử chỉ phản ánh ba mẫu này.
 
 Trên PostgreSQL 17 với seed 20261213 và 5 khoản hoàn thêm bằng seed 9999, cả ba lần kiểm tra đều đạt tại checkpoint.
 

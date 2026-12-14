@@ -77,10 +77,11 @@ docker compose run --rm pipeline python -m commerce_hub check --acceptance --rec
 | `check` | Chạy 14 phép kiểm SQL và chẩn đoán ID lệch. Mặc định coi cặp tệp nguồn là snapshot đầy đủ để đối soát manifest và các mart. |
 | `check --changes` | Đối chiếu riêng các ID có mặt trong tệp thay đổi. Trạng thái toàn nguồn là `UNKNOWN`. |
 | `check --json` | Xuất kết quả máy đọc được. Lệnh `sync` cũng hỗ trợ `--json`. |
+| `check --require-current` | Yêu cầu đủ hai nguồn, lịch sử đã kiểm và snapshot `CURRENT`. Có thể kết hợp với `--acceptance`. Không dùng chung với `--changes` hoặc `--sql-only`. |
 | `check --record` | Ghi thêm một bản tóm tắt vào `ops.reconciliation_runs` sau khi kiểm tra. Cần quyền ghi và migration 005. |
 | `check --sql-only` | Kiểm tra SQL và đọc tổng số liệu trong PostgreSQL, bỏ qua tệp cục bộ. |
 
-Kết quả ghi `PASS`, `FAIL` hoặc `SKIP` cho từng phần. Lệnh trả mã 1 khi có lỗi. Với `--data-dir`, trỏ tới bản sao đầy đủ của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu ID và hash của từng phiên bản với staging, rồi so số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Khi lệch, xem tên mart, khóa, giá trị kỳ vọng và giá trị trong DB.
+Với `--data-dir`, trỏ tới bản sao ổn định của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu mọi phiên bản đủ điều kiện với lịch sử công bố trước khi so bản mới nhất với staging và kiểm tra số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Xem `history_status` và `history_issues` trong JSON khi KPI khớp nhưng lịch sử xung đột. Tài khoản BI thiếu quyền đọc lịch sử sẽ thấy `UNKNOWN`. Dùng tài khoản pipeline khi nghiệm thu.
 
 Lệnh đọc checkpoint và các báo cáo trong cùng một giao dịch chỉ đọc. Mốc `upper` thuộc `run_id` công bố thành công gần nhất. Chỉ các phiên bản có `updated_at < upper` được tính vào báo cáo. Manifest mô tả toàn bộ tệp nguồn, kể cả các dòng chờ lượt sau. Xem [quy tắc tính KPI](docs/KPI_DEFINITIONS.md).
 

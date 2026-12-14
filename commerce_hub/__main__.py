@@ -58,6 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--data-dir", type=Path, default=_default_data_dir())
     p_check.add_argument("--json", action="store_true", help="Emit one JSON report, including differences")
     p_check.add_argument("--record", action="store_true", help="Append the summary to ops.reconciliation_runs")
+    p_check.add_argument("--require-current", action="store_true", help="Require a complete, current source snapshot")
     mode = p_check.add_mutually_exclusive_group()
     mode.add_argument("--changes", action="store_true", help="Compare supplied IDs only, not a complete snapshot")
     mode.add_argument("--sql-only", action="store_true", help="Run database checks without reading local files")
@@ -124,11 +125,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         from commerce_hub.pipeline import run_check
 
+        if args.require_current and (args.sql_only or args.changes):
+            parser.error("--require-current cannot be used with --changes or --sql-only")
         report = run_check(
             args.database_url,
             data_dir=None if args.sql_only else args.data_dir,
             acceptance=args.acceptance,
             changes_only=args.changes,
+            require_current=args.require_current,
             record=args.record,
         )
         if args.json:
@@ -140,6 +144,11 @@ def main(argv: list[str] | None = None) -> int:
               f"checkpoint={report['checkpoint_status']} snapshot={report['snapshot_status']}")
         if "check_id" in report:
             print(f"Recorded check_id={report['check_id']}")
+        if report["history_note"]:
+            print(report["history_note"])
+        for issue in report["history_issues"]:
+            if issue["code"] == "UNVERIFIED_LEGACY":
+                print(f"Unverified legacy {issue['source']} {issue['id']} at {issue['updated_at']}")
         for name, counts in report["source_counts"].items():
             details = " ".join(f"{key}={value}" for key, value in counts.items()) if counts else "unknown"
             print(f"{name}: {details}")

@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 from commerce_hub.__main__ import main
@@ -199,7 +200,7 @@ class DatabaseIntegrationTests(unittest.TestCase):
         with _ApiServerContext(snapshot / "orders.json") as api:
             result = run_sync(
                 self.db_url, api.base_url, snapshot,
-                upper_override=datetime(2026, 12, 1, tzinfo=timezone.utc),
+                upper_override=datetime(2026, 12, 14, tzinfo=timezone.utc),
             )
         self.assertEqual(result.orders_published, 10_000)
         with psycopg.connect(self.db_url) as conn:
@@ -211,8 +212,11 @@ class DatabaseIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, output[:3000])
         self.assertIn(f"Published run_id={result.run_id}", output)
         self.assertNotIn("[SKIP]", output)
-        # scripts/benchmark.py parses the final line directly as JSON.
-        self.assertEqual(json.loads(output.split("DB totals: ")[-1])["net_sales_cents"], manifest["net_sales_cents"])
+        code, output_json = self._check_cli("--acceptance", "--require-current", "--json", data_dir=snapshot)
+        self.assertEqual(code, 0, output_json[:3000])
+        checked = json.loads(output_json)
+        self.assertEqual(checked["history_status"], "PASS")
+        self.assertEqual(checked["db_totals"]["net_sales_cents"], manifest["net_sales_cents"])
         for name in (
             "SQL", "manifest.json", "orders.json", "refunds.csv", "reference totals",
             "mart.daily_sales", "mart.daily_order_cohorts", "mart.product_sales",
@@ -230,6 +234,35 @@ class DatabaseIntegrationTests(unittest.TestCase):
                     self.assertIn(f"{name}: Required file missing", output)
                 finally:
                     saved.rename(path)
+
+        # B2: the latest version and regenerated manifest still match to the cent.
+        path = snapshot / "refunds.csv"
+        original = path.read_text(encoding="utf-8")
+        row = original.splitlines()[1]
+        self.assertTrue(row.startswith("REF000001,"))
+        newer = original.replace(row, row.rsplit(",", 1)[0] + ",2026-12-13T03:00:00Z")
+        path.write_text(newer, encoding="utf-8")
+        with _ApiServerContext(snapshot / "orders.json") as api:
+            second = run_sync(self.db_url, api.base_url, snapshot, upper_override=result.window_upper)
+        path.write_text(newer + row.replace(",7600,", ",7601,") + "\n", encoding="utf-8")
+        with path.open(encoding="utf-8") as fh:
+            regenerated = build_manifest(json.loads((snapshot / "orders.json").read_text(encoding="utf-8")),
+                                         list(csv.DictReader(fh)))
+        (snapshot / "manifest.json").write_text(json.dumps(regenerated), encoding="utf-8")
+        code, output = self._check_cli("--acceptance", "--json", "--record", data_dir=snapshot)
+        self.assertEqual(code, 1)
+        report = json.loads(output)
+        self.assertEqual(report["run_id"], second.run_id)
+        self.assertEqual(report["coverage"]["manifest.json"], "PASS")
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 86270000)
+        self.assertEqual(report["history_issues"][0]["published_run_id"], result.run_id)
+        self.assertEqual(report["history_issues"][0]["updated_at"], "2026-09-11T14:20:26+00:00")
+        with psycopg.connect(self.db_url) as conn:
+            self.assertEqual(conn.execute(
+                """SELECT run_id, passed, checkpoint_status, snapshot_status, coverage->>'history'
+                   FROM ops.reconciliation_runs WHERE check_id = %s""", (report["check_id"],)
+            ).fetchone(), (second.run_id, False, "PASS", "DRIFT", "FAIL"))
+        path.write_text(newer, encoding="utf-8")
 
         del manifest["paid_order_count"]
         manifest["refund_row_count"] += 1
@@ -565,14 +598,39 @@ class DatabaseIntegrationTests(unittest.TestCase):
             with patch.object(OrdersApiClient, "fetch_orders", return_value=[revised]):
                 second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             self.assertEqual((second.orders_published, second.refunds_published), (1, 1))
+            orders = json.loads(path.read_text(encoding="utf-8"))
+            orders[1] = revised
+            path.write_text(json.dumps(orders), encoding="utf-8")
 
             # The original timestamp no longer exists in staging. Check even
             # when a newer refund is present in the same file.
             changed = original.splitlines()[1].replace(",600,", ",800,")
             refunds.write_text(newer + changed + "\n", encoding="utf-8")
+            before = self._published_state()
+            report = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertEqual(self._published_state(), before)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["db_totals"]["net_sales_cents"], 4100)
+            self.assertEqual((report["checkpoint_status"], report["snapshot_status"]), ("PASS", "DRIFT"))
+            self.assertEqual(report["history_status"], "FAIL")
+            issue, = report["history_issues"]
+            self.assertEqual((issue["code"], issue["id"], issue["published_run_id"]),
+                             ("VERSION_CONFLICT", "REF000001", first.run_id))
+            changes = run_check(self.db_url, data_dir=self.tmp_dir, changes_only=True)
+            self.assertEqual(changes["history_issues"], [issue])
+            self.assertEqual(changes["snapshot_status"], "UNKNOWN")
             self._assert_failed_sync(api, "VERSION_CONFLICT")
+            refunds.write_text(newer + original.splitlines()[1] + "\n", encoding="utf-8")
+            clean = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+            self.assertTrue(clean["passed"], clean["reconciliation_errors"])
+            old_order = dict(order, customer_id="CHANGED")
+            path.write_text(json.dumps([revised, old_order]), encoding="utf-8")
+            old = run_check(self.db_url, data_dir=self.tmp_dir, changes_only=True)
+            issue, = old["history_issues"]
+            self.assertEqual((issue["source"], issue["id"], issue["published_run_id"]),
+                             ("order", order["order_id"], first.run_id))
             refunds.write_text(original, encoding="utf-8")
-            with patch.object(OrdersApiClient, "fetch_orders", return_value=[dict(order, customer_id="CHANGED")]):
+            with patch.object(OrdersApiClient, "fetch_orders", return_value=[old_order]):
                 self._assert_failed_sync(api, "VERSION_CONFLICT", full=True)
             replay = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
             self.assertEqual((replay.new_raw_versions, replay.orders_published, replay.refunds_published), (0, 0, 0))
@@ -598,9 +656,17 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             other["updated_at"] = "2026-10-05T12:00:00Z"
             other["items"][0]["item_id"] = "ITM0000002"
+            path.write_text(json.dumps([other]), encoding="utf-8")
+            issue, = run_check(self.db_url, data_dir=self.tmp_dir, changes_only=True)["history_issues"]
+            self.assertEqual((issue["code"], issue["id"], issue["owner_id"], issue["published_run_id"]),
+                             ("ITEM_OWNER_CONFLICT", "ITM0000002", "ORD000002", first.run_id))
+            self.assertEqual(issue["updated_at"], "2026-10-05T12:00:00+00:00")
             with patch.object(OrdersApiClient, "fetch_orders", return_value=[other]):
                 self._assert_failed_sync(api, "VALIDATION_ERROR")
                 other["items"][0]["item_id"] = "CORRECTED"
+                path.write_text(json.dumps([other]), encoding="utf-8")
+                self.assertEqual(run_check(self.db_url, data_dir=self.tmp_dir, changes_only=True)["history_status"],
+                                 "PASS")
                 fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             self.assertEqual(fixed.orders_published, 1)
         with psycopg.connect(self.db_url) as conn:
@@ -802,6 +868,11 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertEqual(pending["source_counts"]["refunds"]["eligible"], 1)
             self.assertEqual(pending["differences"], [])
             self.assertEqual(pending["db_totals"]["net_sales_cents"], 4200)
+            code, output = self._check_cli("--json", "--require-current")
+            self.assertEqual(code, 1)
+            strict = json.loads(output)
+            self.assertEqual((strict["checkpoint_status"], strict["snapshot_status"]), ("PASS", "PENDING"))
+            self.assertEqual(strict["coverage"]["require_current"], "FAIL")
 
             out = io.StringIO()
             with redirect_stdout(out), patch("commerce_hub.pipeline.run_sync", partial(run_sync, upper_override=NEXT_TIME)):
@@ -811,7 +882,8 @@ class DatabaseIntegrationTests(unittest.TestCase):
             second = json.loads(out.getvalue())
             self.assertEqual((second["new_raw_versions"], second["refunds_published"], second["refunds_pending"]),
                              (0, 5, 0))
-            caught_up = run_check(self.db_url, data_dir=self.tmp_dir, record=True)
+            caught_up = run_check(self.db_url, data_dir=self.tmp_dir, record=True, require_current=True)
+            self.assertTrue(caught_up["passed"])
             self.assertEqual(caught_up["snapshot_status"], "CURRENT")
             self.assertEqual(caught_up["source_counts"]["refunds"]["pending"], 0)
             self.assertEqual(caught_up["db_totals"]["net_sales_cents"], 3700)
@@ -890,6 +962,91 @@ class DatabaseIntegrationTests(unittest.TestCase):
         self.assertEqual(missing["scope"], "incomplete")
         self.assertIsNone(missing["source_counts"]["refunds"])
         self.assertEqual(missing["snapshot_status"], "UNKNOWN")
+
+    def test_history_requires_proof_without_granting_raw_to_bi(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        reader = make_conninfo(self.db_url, user="hub_reader",
+                               password=os.environ.get("READER_PASSWORD", "hub_reader_password"))
+        partial_report = run_check(reader, data_dir=self.tmp_dir)
+        self.assertTrue(partial_report["passed"])
+        self.assertEqual(partial_report["checkpoint_status"], "PASS")
+        self.assertEqual(partial_report["history_status"], "UNKNOWN")
+        self.assertEqual(partial_report["snapshot_status"], "UNKNOWN")
+        self.assertIn("privileges", partial_report["history_note"])
+        self.assertFalse(run_check(reader, data_dir=self.tmp_dir, require_current=True)["passed"])
+        with psycopg.connect(reader) as conn:
+            self.assertFalse(conn.execute("SELECT has_schema_privilege('raw','USAGE')").fetchone()[0])
+
+        # A legacy observation at an older key cannot prove a conflict or reserve it.
+        path = self.tmp_dir / "refunds.csv"
+        original = path.read_text(encoding="utf-8")
+        old = original.splitlines()[1].replace("05:05:00Z", "05:04:00Z")
+        path.write_text(original + old + "\n", encoding="utf-8")
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("""
+                WITH observed AS (
+                    INSERT INTO raw.records(source_type, source_id, source_updated_at, payload_hash, payload,
+                                            first_seen_run_id)
+                    VALUES ('refund', ' REF000001 ', '2026-10-02 05:04:00+00', 'unknown', '{}', 1) RETURNING id
+                )
+                INSERT INTO raw.unverified_legacy SELECT id FROM observed
+            """)
+        report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+        self.assertFalse(report["passed"])
+        self.assertEqual((report["checkpoint_status"], report["snapshot_status"]), ("PASS", "UNKNOWN"))
+        self.assertEqual(report["history_status"], "UNKNOWN")
+        self.assertEqual(report["history_issues"][0]["code"], "UNVERIFIED_LEGACY")
+        self.assertIsNone(report["history_issues"][0]["published_run_id"])
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            replay = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        self.assertEqual(replay.refunds_published, 0)
+        path.write_text(original, encoding="utf-8")
+        self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
+
+    def test_strict_snapshot_needs_both_sources_and_default_is_read_only(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        readonly = make_conninfo(self.db_url, options="-c default_transaction_read_only=on")
+        self.assertTrue(run_check(readonly, data_dir=self.tmp_dir)["passed"])
+        self.assertEqual(run_check(readonly)["history_status"], "SKIP")
+        for name, expected in (("orders.json", "PASS"), ("refunds.csv", "SKIP")):
+            (self.tmp_dir / name).unlink()
+            default = run_check(readonly, data_dir=self.tmp_dir)
+            self.assertTrue(default["passed"])
+            self.assertEqual(default["history_status"], expected)
+            code, output = self._check_cli("--require-current", "--json")
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(output)["snapshot_status"], "UNKNOWN")
+
+    def test_record_uses_original_run_and_reports_audit_failure(self) -> None:
+        connect = psycopg.connect
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+
+            def advance_before_audit(*args, **kwargs):
+                if "row_factory" not in kwargs:
+                    with patch("psycopg.connect", connect):
+                        run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+                return connect(*args, **kwargs)
+
+            with patch("psycopg.connect", side_effect=advance_before_audit):
+                recorded = run_check(self.db_url, data_dir=self.tmp_dir, record=True)
+        with connect(self.db_url) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT run_id, coverage->>'history' FROM ops.reconciliation_runs WHERE check_id=%s",
+                (recorded["check_id"],)
+            ).fetchone(), (first.run_id, "PASS"))
+            self.assertEqual(conn.execute("SELECT run_id FROM ops.checkpoints").fetchone(), (first.run_id + 1,))
+
+        readonly = make_conninfo(self.db_url, options="-c default_transaction_read_only=on")
+        failed = run_check(readonly, data_dir=self.tmp_dir, record=True)
+        self.assertFalse(failed["passed"])
+        self.assertNotIn("check_id", failed)
+        self.assertIn("RECORD_ERROR", failed["reconciliation_errors"][0])
+        self.assertEqual(failed["snapshot_status"], "CURRENT")
+        with connect(self.db_url) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM ops.reconciliation_runs").fetchone(), (1,))
 
     def test_changes_at_lookback_start_and_missing_refund_suggest_incremental_sync(self) -> None:
         path = self.tmp_dir / "orders.json"
