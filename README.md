@@ -2,6 +2,10 @@
 
 Pipeline dữ liệu tích hợp (Orders API + Refunds CSV -> PostgreSQL 17 -> Metabase) với cơ chế lưu lịch sử phiên bản thô (`raw`), chuẩn hóa/kiểm định hợp đồng dữ liệu, công bố nguyên tử (`stg`), 14 SQL quality checks (`ops`), và các lớp báo cáo tách biệt **Event-Day** và **Paid-Order Cohort** (`mart`).
 
+**[Video demo 47 giây (MP4)](docs/demo/commerce-data-hub.mp4)** · [Ba trang Metabase và case study](docs/CASE_STUDY_EN.md) · [Kết quả và cách đo lại](docs/BENCHMARK.md)
+
+Với 10.000 đơn giả lập, chạy lại cùng nguồn tạo **0 phiên bản raw mới**. Năm khoản hoàn đến muộn làm doanh số ròng giảm **198,50 USD**. Khi lô tiếp theo bị từ chối, dashboard vẫn hiển thị số liệu của lần công bố thành công gần nhất.
+
 ## Cấu trúc mã nguồn
 
 1. `commerce_hub/generate.py`: Sinh dữ liệu synthetic (10.000 đơn hàng, kênh `web`/`marketplace`, `USD`), `refunds.csv`, `manifest.json` và tiện ích thêm late refund.
@@ -16,6 +20,8 @@ Pipeline dữ liệu tích hợp (Orders API + Refunds CSV -> PostgreSQL 17 -> M
 
 ## Chạy nhanh trên máy sạch
 
+Dùng Python 3.12 và Docker Compose trong một checkout mới, với tên dự án Compose riêng và các cổng 5432, 8080, 3000 còn trống. Các lệnh dưới đây tạo `.env` và ghi dữ liệu mẫu vào `data/`. Nếu đã có cấu hình hoặc dữ liệu riêng, hãy giữ nguyên chúng và dùng thư mục khác cho demo.
+
 ### 1. Sinh dữ liệu 10.000 đơn hàng
 
 ```bash
@@ -25,13 +31,13 @@ python -m commerce_hub generate --data-dir data --orders 10000 --seed 20261213
 ### 2. Khởi động PostgreSQL 17, Mock API và Metabase
 
 ```bash
-cp .env.example .env
+python -c "from pathlib import Path; Path('.env').open('xb').write(Path('.env.example').read_bytes())"
 ```
 
 Đặt `READER_PASSWORD` trong `.env` trước khi tạo volume PostgreSQL mới. Compose dùng giá trị này để tạo tài khoản đọc `hub_reader` và cấu hình kết nối Metabase.
 
 ```bash
-docker compose up -d --build postgres mock-api
+docker compose up -d --build --wait postgres mock-api
 ```
 
 *(Tùy chọn: chạy thêm Metabase UI trên cổng `3000`)*
@@ -57,22 +63,27 @@ Kết quả ghi `PASS`, `FAIL` hoặc `SKIP` cho từng phần. Lệnh trả mã
 
 Lệnh đọc checkpoint và các báo cáo trong cùng một giao dịch chỉ đọc. Mốc `upper` thuộc `run_id` công bố thành công gần nhất. Chỉ các phiên bản có `updated_at < upper` được tính vào báo cáo. Manifest mô tả toàn bộ tệp nguồn, kể cả các dòng chờ lượt sau. Xem [quy tắc tính KPI](docs/KPI_DEFINITIONS.md).
 
+Để theo dõi từng bước trên dashboard, [dựng Metabase](#thiết-lập-dashboard-trên-metabase) ngay sau lần nạp đầu, giữ bộ lọc mặc định và làm mới trang sau mỗi lượt.
+
 ### 4. Kiểm tra Idempotency và Late-Arriving Refunds
 
 Chạy lại `sync` — số đơn/refund và tổng tiền không đổi (`new_raw=0`):
 
 ```bash
 docker compose run --rm pipeline python -m commerce_hub sync
-docker compose run --rm pipeline python -m commerce_hub check
+docker compose run --rm pipeline python -m commerce_hub check --acceptance
 ```
 
 Thêm late refund và chạy incremental sync:
 
 ```bash
-python -m commerce_hub add-late-refunds --data-dir data --count 5
+python -m commerce_hub add-late-refunds --data-dir data --count 5 --seed 9999
+python -c "import time; time.sleep(2)"
 docker compose run --rm pipeline python -m commerce_hub sync
-docker compose run --rm pipeline python -m commerce_hub check
+docker compose run --rm pipeline python -m commerce_hub check --acceptance
 ```
+
+Chờ hai giây để `upper` vượt qua giây ghi refund. Kiểm tra `published(orders=0, refunds=5)` và `"net_sales_cents": 86250150` trong kết quả. Nếu mới thấy `new_raw=5` nhưng chưa công bố, kiểm tra đồng hồ máy và container rồi chỉ chạy lại `sync` và `check --acceptance`. Đừng thêm 5 dòng lần nữa.
 
 ### 5. Thử kịch bản dữ liệu lỗi (Quarantine & Rollback)
 
@@ -80,7 +91,13 @@ docker compose run --rm pipeline python -m commerce_hub check
 docker compose run --rm pipeline python -m commerce_hub sync --refunds-csv /app/scenarios/over_refund.csv
 ```
 
-Lệnh trên sẽ thất bại, ghi lỗi vào `ops.quarantine`, đánh dấu `ops.pipeline_runs` là `failed`, và giữ nguyên `ops.checkpoints` cũng như dữ liệu đã công bố trước đó.
+Lệnh trên trả mã 1, ghi lỗi vào `ops.quarantine` và đánh dấu lượt chạy là `failed` trong `ops.pipeline_runs`. Với seed `20261213`, đơn `ORD000001` đang chờ thanh toán nên pipeline từ chối khoản hoàn trước khi kiểm tra số tiền. Với fixture ba đơn, cùng tệp này kích hoạt lỗi hoàn vượt mức.
+
+Chạy riêng lệnh sau và so sánh dòng `Published run_id` cùng mốc `upper` với bước 4. Cả hai phải giữ nguyên. Trên database mới theo đúng trình tự demo, lượt 4 thất bại và lượt 3 vẫn là lượt được công bố.
+
+```bash
+docker compose run --rm pipeline python -m commerce_hub check --acceptance
+```
 
 ### 6. Khôi phục sau khi đồng bộ gặp lỗi
 

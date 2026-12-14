@@ -445,6 +445,11 @@ def run_sync(
                         ),
                     )
 
+                # Autoanalyze cannot see the initial load before commit. Give the
+                # mart joins current statistics for this transaction's checks.
+                if mode == "full" and orders_to_publish:
+                    cur.execute("ANALYZE stg.orders, stg.order_items, stg.refunds")
+
                 # Run 14 SQL quality checks inside the same transaction
                 cur.execute(quality_sql)
                 quality_rows = cur.fetchall()

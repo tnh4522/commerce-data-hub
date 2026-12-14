@@ -165,6 +165,11 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 upper_override=datetime(2026, 12, 1, tzinfo=timezone.utc),
             )
         self.assertEqual(result.orders_published, 10_000)
+        with psycopg.connect(self.db_url) as conn:
+            analyzed = conn.execute(
+                "SELECT DISTINCT tablename FROM pg_stats WHERE schemaname = 'stg' AND attname = 'order_id'"
+            ).fetchall()
+            self.assertEqual({name for (name,) in analyzed}, {"orders", "order_items", "refunds"})
         code, output = self._check_cli("--acceptance")
         self.assertEqual(code, 0, output[:3000])
         self.assertIn(f"Published run_id={result.run_id}", output)
