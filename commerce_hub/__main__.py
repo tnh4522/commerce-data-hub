@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -66,14 +67,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "generate":
-        manifest = generate_dataset(args.data_dir, num_orders=args.orders, seed=args.seed)
-        print(json.dumps(manifest, indent=2))
-        return 0
-
-    if args.command == "add-late-refunds":
-        added = append_late_refunds(args.data_dir, count=args.count, seed=args.seed)
-        print(f"Appended {len(added)} late refunds to {args.data_dir / 'refunds.csv'}")
+    if args.command in ("generate", "add-late-refunds"):
+        try:
+            if args.command == "generate":
+                manifest = generate_dataset(args.data_dir, num_orders=args.orders, seed=args.seed)
+                print(json.dumps(manifest, indent=2))
+            else:
+                added = append_late_refunds(args.data_dir, count=args.count, seed=args.seed)
+                print(f"Appended {len(added)} late refunds to {args.data_dir / 'refunds.csv'}")
+        except (OSError, ValueError, csv.Error) as exc:
+            print(f"{args.command} failed: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "serve-api":

@@ -16,7 +16,19 @@ Với 10.000 đơn giả lập, chạy lại cùng nguồn tạo **0 phiên bả
 6. `sql/002_marts.sql` & `sql/003_quality_checks.sql`: Các view tổng hợp không nhân bản số tiền và 14 bài kiểm tra chất lượng SQL.
 7. `dashboard/` gồm 6 truy vấn SQL và [script dựng dashboard](dashboard/provision.py) với 14 thẻ trên 3 trang Metabase.
 8. `fixtures/` & `scenarios/`: Bộ fixture 3 đơn hàng kiểm tra tay và các kịch bản lỗi (`over_refund.csv`, `orphan_refund.csv`, `version_conflict_orders.json`).
-9. `tests/`: Unit tests (`test_core.py`, `test_http_client.py`, `test_generate.py`) và PostgreSQL integration tests (`test_integration_db.py`).
+9. `tests/` gồm kiểm thử nghiệp vụ, HTTP, sinh và bảo vệ tệp, cùng bộ tích hợp PostgreSQL và kiểm tra từ chối reset.
+
+## Demo biệt lập trên PowerShell 7
+
+Từ thư mục gốc, dùng Docker Compose hỗ trợ `!reset` và `!override`. Lệnh sau chạy tự động, kể cả khi các cổng 5432, 8080 và 3000 đang được dùng.
+
+```powershell
+pwsh -NoProfile -File ./scripts/demo.ps1
+```
+
+[Script](scripts/demo.ps1) tạo thư mục tạm, cấu hình từ `.env.example`, dữ liệu mẫu, tên dự án Compose và volume riêng. PostgreSQL và mock API chỉ dùng mạng nội bộ. Docker cấp cổng Metabase trên `127.0.0.1`. Python chạy bên trong container. Script kiểm tra lần nạp 10.000 đơn, chạy lại với `new_raw=0`, công bố 5 khoản hoàn và từ chối lô lỗi. Lần công bố cuối phải vẫn là lượt 3 với cùng `upper` và 86.250.150 cent.
+
+Thêm `-Interactive` để dừng sau từng bước và xem dashboard. Đợi Metabase khởi động tại URL được in ra, tạo tài khoản tạm rồi làm theo lời nhắc để dựng dashboard. Khi kết thúc hoặc gặp lỗi, script dọn dự án vừa tạo, bao gồm dữ liệu Metabase tạm. Nếu bị tắt cưỡng bức, xem tên `hubdemo…` và đường dẫn ở dòng đầu. Chỉ trong thư mục tạm tương ứng, xác nhận đúng dự án với `docker compose -p <tên> -f docker-compose.yml -f scripts/benchmark.compose.yml -f demo.yml ps` trước khi thay `ps` bằng `--profile tools down --volumes --rmi local`. Không chạy lệnh dọn từ thư mục làm việc chính.
 
 ## Chạy nhanh trên máy sạch
 
@@ -27,6 +39,8 @@ Dùng Python 3.12 và Docker Compose trong một checkout mới, với tên dự
 ```bash
 python -m commerce_hub generate --data-dir data --orders 10000 --seed 20261213
 ```
+
+`generate` từ chối nếu đã có bất kỳ tệp đích nào trong ba tệp `orders.json`, `refunds.csv`, `manifest.json`. Có thể dùng `--data-dir data-new` để tạo bộ khác. Compose thủ công vẫn đọc `./data`. Bộ sinh kiểm tra lại các tệp tạm rồi tạo liên kết cứng để tránh ghi đè ngay cả khi có tệp mới xuất hiện giữa chừng. Dùng hệ thống tệp hỗ trợ hard link.
 
 ### 2. Khởi động PostgreSQL 17, Mock API và Metabase
 
@@ -101,6 +115,12 @@ docker compose run --rm pipeline python -m commerce_hub check --acceptance
 
 ### 6. Khôi phục sau khi đồng bộ gặp lỗi
 
+**Khi ghi tệp bị gián đoạn.** `add-late-refunds` kiểm tra các chỉ số trong manifest cũ và bản mới trước khi thay CSV rồi thay manifest. Đây là hai thao tác riêng. Nếu bước thứ hai lỗi, công cụ khôi phục CSV cũ. Trong khi còn `.commerce-hub-write`, các lệnh ghi tiếp theo và bước đọc CSV sẽ từ chối chạy.
+
+1. Xác nhận không còn tiến trình ghi, tạm dừng đồng bộ và sao lưu nguyên thư mục, kể cả tệp ẩn.
+2. Nếu cả hai bản cũ trong `.commerce-hub-write/previous/` còn đầy đủ, lấy chúng cùng `orders.json` gốc sang thư mục trống để kiểm tra. Khi khởi tạo mới bị ngắt hoặc bản sao chưa đủ, tạo bộ mẫu ở thư mục mới hoặc dùng bản sao lưu đã biết. Không ghép CSV và manifest khác lượt.
+3. Chỉ đưa bộ đã đối chiếu vào sử dụng sau khi xử lý thư mục ghi dở. Nếu thay snapshot đơn hàng, khởi động lại mock API. Chạy `sync` rồi `check --acceptance` cho bộ 10.000 đơn. Kiểm tra các ID hoàn trước khi thêm lại để tránh nhân đôi.
+
 Mock API đọc `data/orders.json` một lần khi khởi động. Nếu thiếu tệp lúc khởi động, cả `/health` và `/orders` trả HTTP 503. Sau khi khôi phục hoặc thay snapshot, chạy `docker compose restart mock-api`. Dùng `sync --full` nếu cần đọc lại các đơn cũ hơn cửa sổ 48 giờ.
 
 Mỗi lần đồng bộ đọc lại `refunds.csv`. Tệp cần có đủ tám cột như [CSV mẫu](fixtures/three_orders_refunds.csv), mỗi cột xuất hiện đúng một lần. Tệp chỉ có tiêu đề hợp lệ và snapshot đơn hàng `[]` đều được chấp nhận. Nếu thiếu CSV hoặc sai cấu trúc, hãy sửa nguồn rồi chạy lại `sync`.
@@ -134,7 +154,7 @@ Từ thư mục gốc, dùng Python 3.12 để cài dependency và chạy unit t
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m unittest -v tests.test_core tests.test_generate tests.test_http_client
+python -m unittest -v tests.test_core tests.test_generate tests.test_dataset_files tests.test_http_client
 ```
 
 Để chạy cả bài bảo vệ reset và bài lifecycle, mở một phiên PowerShell ở thư mục gốc. Tạo PostgreSQL 17 dùng một lần trên cổng local 55432.
