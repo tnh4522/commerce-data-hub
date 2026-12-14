@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -61,20 +62,65 @@ def _manifest_errors(
     return errors
 
 
-def _snapshot_errors(
-    expected: dict[str, NormalizedOrder] | dict[str, NormalizedRefund], rows: Cursor
+@dataclass
+class Reconciliation:
+    sections: Sections
+    scope: str
+    sources: dict[str, dict[str, int] | None]
+    differences: list[dict[str, str]] = field(default_factory=list)
+
+
+def _compare_versions(
+    report: Reconciliation,
+    name: str,
+    expected: dict[str, NormalizedOrder] | dict[str, NormalizedRefund],
+    eligible_count: int,
+    pending: list[str],
+    rows: Cursor,
+    next_lower: datetime,
+    *,
+    snapshot: bool,
 ) -> list[str]:
-    """Pin the supplied versions to the publication, including orders and refunds with no sales impact."""
+    """Count input rows at the cutoff, then compare the latest eligible version per ID."""
     errors = []
     seen = set()
+    waiting = set(pending)
+    counts = report.sources[name] = {
+        "eligible": eligible_count, "pending": len(pending), "missing": 0,
+        "hash_mismatch": 0, "missing_from_source": 0, "unverifiable": 0,
+    }
+
+    def difference(key: str, reason: str, action: str) -> None:
+        counts[reason] += 1
+        report.differences.append({"source": name, "id": key, "reason": reason, "action": action})
+
+    def replay(key: str) -> str:
+        if name == "orders" and expected[key].updated_at < next_lower:
+            return "sync --full"
+        return "sync"
+
     for row in rows:
         key = row["id"]
         seen.add(key)
         if key not in expected:
-            errors.append(f"{key} missing from source snapshot")
+            if not snapshot:
+                continue
+            if key in waiting:
+                # The source replaced the published version with a future one.
+                # The previous payload is needed to reconstruct checkpoint KPIs.
+                difference(key, "unverifiable", "provide source snapshot at checkpoint")
+            else:
+                difference(key, "missing_from_source", "verify snapshot completeness")
+                errors.append(f"{key} missing from source snapshot")
         elif expected[key].payload_hash != row["payload_hash"]:
+            if expected[key].updated_at <= row["updated_at"]:
+                action = "correct source with a newer updated_at"
+            else:
+                action = replay(key)
+            difference(key, "hash_mismatch", action)
             errors.append(f"{key} source payload differs from published version")
     for key in sorted(expected.keys() - seen):
+        difference(key, "missing", replay(key))
         errors.append(f"{key} missing from staging")
     return errors
 
@@ -125,12 +171,6 @@ def _compare_publication(
 ) -> Sections:
     ref = compute_reference_metrics(orders, refunds)
     return {
-        "orders.json": _snapshot_errors(
-            select_latest_orders(orders), cur.execute("SELECT order_id AS id, payload_hash FROM stg.orders")
-        ),
-        "refunds.csv": _snapshot_errors(
-            select_latest_refunds(refunds), cur.execute("SELECT refund_id AS id, payload_hash FROM stg.refunds")
-        ),
         "reference totals": [
             f"{name} expected={value} db={db_totals[name]}"
             for name, value in ref["totals"].items() if value != db_totals[name]
@@ -169,7 +209,9 @@ def reconcile(
     db_totals: dict[str, int],
     *,
     acceptance: bool,
-) -> Sections:
+    changes_only: bool,
+    lookback: timedelta,
+) -> Reconciliation:
     sections: Sections = {
         "manifest.json": None,
         "orders.json": None,
@@ -179,13 +221,18 @@ def reconcile(
         "mart.daily_order_cohorts": None,
         "mart.product_sales": None,
     }
+    report = Reconciliation(sections, "sql_only", {"orders": None, "refunds": None})
     if data_dir is None:
         if acceptance:
             sections["acceptance"] = ["A data directory is required"]
-        return sections
+        return report
 
     files = ("orders.json", "refunds.csv", "manifest.json")
     available = {name for name in files if (data_dir / name).is_file()}
+    snapshot = not changes_only and {"orders.json", "refunds.csv"} <= available
+    report.scope = "snapshot" if snapshot else ("changes" if changes_only else "incomplete")
+    if changes_only and not available.intersection(files[:2]):
+        sections["changes"] = ["At least one source file is required"]
     if acceptance:
         for name in files:
             if name not in available:
@@ -193,44 +240,69 @@ def reconcile(
         if db_totals["total_orders"] != 10_000:
             sections["acceptance"] = [f"Expected 10000 published orders, found {db_totals['total_orders']}"]
 
-    # Read the pair once. Only versions strictly before the publication boundary enter the marts.
-    manifest_totals = db_totals
-    refund_rows = None
-    if {"orders.json", "refunds.csv"} <= available:
-        orders = None
-        refunds = None
+    if upper is None:
+        if available.intersection(files[:2]):
+            sections["reference totals"] = ["No successful publication checkpoint"]
+        return report
+
+    orders = refunds = None
+    if "orders.json" in available:
         try:
             source = json.loads((data_dir / "orders.json").read_text(encoding="utf-8"))
             if not isinstance(source, list) or not all(isinstance(order, dict) for order in source):
                 raise ValueError("Expected a JSON array of orders")
             orders = [normalize_order(order) for order in source]
+            eligible_orders = [o for o in orders if o.updated_at < upper]
+            sections["orders.json"] = _compare_versions(
+                report, "orders", select_latest_orders(eligible_orders), len(eligible_orders),
+                [o.order_id for o in orders if o.updated_at >= upper],
+                cur.execute("SELECT order_id AS id, updated_at, payload_hash FROM stg.orders"),
+                upper - lookback, snapshot=snapshot,
+            )
         except (OSError, ValueError) as exc:
             sections["orders.json"] = [str(exc)]
+
+    if "refunds.csv" in available:
         try:
             refunds = [normalize_refund(row) for row in read_refunds_csv(data_dir / "refunds.csv")]
-            refund_rows = len(refunds)
+            eligible_refunds = [r for r in refunds if r.updated_at < upper]
+            sections["refunds.csv"] = _compare_versions(
+                report, "refunds", select_latest_refunds(eligible_refunds), len(eligible_refunds),
+                [r.refund_id for r in refunds if r.updated_at >= upper],
+                cur.execute("SELECT refund_id AS id, updated_at, payload_hash FROM stg.refunds"),
+                upper - lookback, snapshot=snapshot,
+            )
         except (OSError, ValueError, csv.Error) as exc:
             sections["refunds.csv"] = [str(exc)]
 
-        if upper is None:
-            sections["reference totals"] = ["No successful publication checkpoint"]
-        elif orders is not None and refunds is not None:
-            eligible_orders = [order for order in orders if order.updated_at < upper]
-            eligible_refunds = [refund for refund in refunds if refund.updated_at < upper]
-            try:
-                sections.update(_compare_publication(cur, eligible_orders, eligible_refunds, db_totals))
-                # Generator manifests count the complete files, including versions deferred to a later sync.
-                deferred = len(orders) != len(eligible_orders) or len(refunds) != len(eligible_refunds)
-                if deferred and "manifest.json" in available:
-                    manifest_totals = compute_reference_metrics(orders, refunds)["totals"]
-            except ValidationError as exc:
-                sections["reference totals"] = [str(exc)]
+    if not snapshot or orders is None or refunds is None:
+        return report
+
+    # Never compare whole-database KPIs to a known subset. Keep individual
+    # discrepancies visible even when the complete totals are unknowable.
+    if any(d["reason"] in ("unverifiable", "missing_from_source") for d in report.differences):
+        report.scope = "incomplete"
+        for name, counts in report.sources.items():
+            filename = "orders.json" if name == "orders" else "refunds.csv"
+            if counts and counts["unverifiable"] and not sections[filename]:
+                sections[filename] = None
+        if acceptance:
+            sections["acceptance"] = ["Checkpoint source versions unavailable"]
+        return report
+
+    try:
+        sections.update(_compare_publication(cur, eligible_orders, eligible_refunds, db_totals))
+    except ValidationError as exc:
+        sections["reference totals"] = [str(exc)]
 
     if "manifest.json" in available:
         try:
+            # A generator manifest describes the entire snapshot, including future versions.
+            deferred = len(orders) != len(eligible_orders) or len(refunds) != len(eligible_refunds)
+            totals = compute_reference_metrics(orders, refunds)["totals"] if deferred else db_totals
             sections["manifest.json"] = _manifest_errors(
-                data_dir / "manifest.json", manifest_totals, refund_rows, acceptance=acceptance
+                data_dir / "manifest.json", totals, len(refunds), acceptance=acceptance
             )
         except (OSError, ValueError) as exc:
             sections["manifest.json"] = [str(exc)]
-    return sections
+    return report

@@ -53,6 +53,7 @@ class SyncResult:
     new_raw_versions: int
     orders_published: int
     refunds_published: int
+    refunds_pending: int
     window_lower: datetime
     window_upper: datetime
 
@@ -68,9 +69,11 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
     schema_sql = (sql_dir / "001_schema.sql").read_text(encoding="utf-8")
     marts_sql = (sql_dir / "002_marts.sql").read_text(encoding="utf-8")
     history_sql = (sql_dir / "004_accepted_history.sql").read_text(encoding="utf-8")
+    reconciliation_sql = (sql_dir / "005_reconciliation.sql").read_text(encoding="utf-8")
     with conn.cursor() as cur:
         cur.execute(schema_sql)
         cur.execute(history_sql)
+        cur.execute(reconciliation_sql)
         cur.execute(marts_sql)
     conn.commit()
 
@@ -115,6 +118,7 @@ def _record_quarantine_and_fail(
             """
             UPDATE ops.pipeline_runs
             SET status = 'failed',
+                orders_published = 0, refunds_published = 0,
                 finished_at = NOW(),
                 error_message = %s
             WHERE run_id = %s
@@ -348,6 +352,7 @@ def run_sync(
             norm_orders = [normalize_order(o) for o in raw_orders]
             norm_refunds = [normalize_refund(r) for r in raw_refunds]
             eligible_refunds = [r for r in norm_refunds if r.updated_at < upper]
+            refunds_pending = len(norm_refunds) - len(eligible_refunds)
             check_history(conn, norm_orders, eligible_refunds)
             existing_orders, existing_refunds = _load_existing_staging_state(conn)
             merged_orders = select_latest_orders([*existing_orders.values(), *norm_orders])
@@ -517,10 +522,11 @@ def run_sync(
                     """
                     UPDATE ops.pipeline_runs
                     SET status = 'success',
+                        orders_published = %s, refunds_published = %s, refunds_pending = %s,
                         finished_at = NOW()
                     WHERE run_id = %s
                     """,
-                    (run_id,),
+                    (len(orders_to_publish), len(refunds_to_publish), refunds_pending, run_id),
                 )
             conn.commit()
         except Exception as exc:
@@ -561,6 +567,7 @@ def run_sync(
             new_raw_versions=new_raw_versions,
             orders_published=len(orders_to_publish),
             refunds_published=len(refunds_to_publish),
+            refunds_pending=refunds_pending,
             window_lower=lower,
             window_upper=upper,
         )
@@ -572,12 +579,17 @@ def run_check(
     data_dir: Path | None = None,
     sql_dir: Path = SQL_DIR,
     acceptance: bool = False,
+    changes_only: bool = False,
+    record: bool = False,
 ) -> dict[str, Any]:
     """Check one committed publication. With no data directory, run SQL checks only."""
+    if changes_only and (acceptance or data_dir is None):
+        raise ValueError("Changes require source files and cannot prove acceptance")
     quality_sql = (sql_dir / "003_quality_checks.sql").read_text(encoding="utf-8")
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            checked_at = cur.execute("SELECT transaction_timestamp() AS ts").fetchone()["ts"]
             cur.execute(
                 """
                 SELECT c.run_id, c.last_successful_upper AS window_upper
@@ -613,20 +625,45 @@ def run_check(
             )
             db_totals = dict(cur.fetchone())
 
-            sections = reconcile(cur, data_dir, upper, db_totals, acceptance=acceptance)
+            result = reconcile(
+                cur, data_dir, upper, db_totals, acceptance=acceptance,
+                changes_only=changes_only, lookback=timedelta(hours=LOOKBACK_HOURS),
+            )
 
     failed_checks = [c for c in checks if not c["passed"]]
     reconciliation_errors = [sql_error] if sql_error else []
     coverage = {"SQL": "FAIL" if sql_error or failed_checks else "PASS"}
-    for name, errors in sections.items():
+    for name, errors in result.sections.items():
         if errors is None:
             coverage[name] = "SKIP"
         else:
             coverage[name] = "FAIL" if errors else "PASS"
             reconciliation_errors.extend(f"{name}: {error}" for error in errors)
 
-    return {
+    # A manifest describes the whole input, and the acceptance size is a demo
+    # constraint. Neither changes the outcome of the checkpoint comparison.
+    checkpoint_status = "UNKNOWN"
+    snapshot_status = "UNKNOWN"
+    if result.scope == "snapshot" and publication:
+        checkpoint_failed = any(
+            status == "FAIL" for name, status in coverage.items() if name not in ("manifest.json", "acceptance")
+        )
+        checkpoint_status = "FAIL" if checkpoint_failed else "PASS"
+        if checkpoint_failed or coverage["manifest.json"] == "FAIL":
+            snapshot_status = "DRIFT"
+        elif any(source and source["pending"] for source in result.sources.values()):
+            snapshot_status = "PENDING"
+        else:
+            snapshot_status = "CURRENT"
+
+    report = {
         "passed": not failed_checks and not reconciliation_errors,
+        "checked_at": _ensure_utc(checked_at).isoformat(),
+        "scope": result.scope,
+        "checkpoint_status": checkpoint_status,
+        "snapshot_status": snapshot_status,
+        "source_counts": result.sources,
+        "differences": result.differences,
         "run_id": publication["run_id"] if publication else None,
         "window_upper": _ensure_utc(upper).isoformat() if upper else None,
         "coverage": coverage,
@@ -635,6 +672,22 @@ def run_check(
         "db_totals": db_totals,
         "reconciliation_errors": reconciliation_errors,
     }
+    if record:
+        # Append separately from the read-only snapshot. A concurrent sync may
+        # have advanced the checkpoint, so never look up the run a second time.
+        with psycopg.connect(database_url) as audit:
+            report["check_id"] = audit.execute(
+                """
+                INSERT INTO ops.reconciliation_runs (
+                    run_id, window_upper, checked_at, scope, passed, checkpoint_status,
+                    snapshot_status, coverage, source_counts
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING check_id
+                """,
+                (report["run_id"], upper, checked_at, result.scope, report["passed"], checkpoint_status,
+                 snapshot_status, Jsonb(coverage), Jsonb(result.sources)),
+            ).fetchone()[0]
+    return report
 
 
 def get_env_database_url() -> str:

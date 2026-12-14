@@ -7,6 +7,7 @@ import csv
 import json
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from commerce_hub.generate import append_late_refunds, generate_dataset
@@ -50,11 +51,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--api-url", default=_default_api_url())
     p_sync.add_argument("--data-dir", type=Path, default=_default_data_dir())
     p_sync.add_argument("--refunds-csv", type=Path, default=None)
+    p_sync.add_argument("--json", action="store_true", help="Emit one JSON result")
 
     p_check = sub.add_parser("check", help="Check SQL and reconcile published KPIs against available source files")
     p_check.add_argument("--database-url", default=_default_db_url())
     p_check.add_argument("--data-dir", type=Path, default=_default_data_dir())
+    p_check.add_argument("--json", action="store_true", help="Emit one JSON report, including differences")
+    p_check.add_argument("--record", action="store_true", help="Append the summary to ops.reconciliation_runs")
     mode = p_check.add_mutually_exclusive_group()
+    mode.add_argument("--changes", action="store_true", help="Compare supplied IDs only, not a complete snapshot")
     mode.add_argument("--sql-only", action="store_true", help="Run database checks without reading local files")
     mode.add_argument(
         "--acceptance", action="store_true", help="Require a complete manifest and both sources for 10,000 orders"
@@ -95,15 +100,25 @@ def main(argv: list[str] | None = None) -> int:
                 full=args.full,
                 refunds_csv_path=args.refunds_csv,
             )
+            if args.json:
+                result = asdict(res)
+                result["window_lower"] = res.window_lower.isoformat()
+                result["window_upper"] = res.window_upper.isoformat()
+                print(json.dumps(result))
+                return 0
             print(
                 f"Sync run_id={res.run_id} status={res.status} "
                 f"fetched(orders={res.orders_fetched}, refunds={res.refunds_fetched}) "
                 f"new_raw={res.new_raw_versions} "
-                f"published(orders={res.orders_published}, refunds={res.refunds_published})"
+                f"published(orders={res.orders_published}, refunds={res.refunds_published}) "
+                f"refunds_pending={res.refunds_pending}"
             )
             return 0
         except PipelineFailureError as exc:
-            print(f"Sync FAILED: {exc}", file=sys.stderr)
+            if args.json:
+                print(json.dumps({"status": "failed", "error": str(exc)}))
+            else:
+                print(f"Sync FAILED: {exc}", file=sys.stderr)
             return 1
 
     if args.command == "check":
@@ -113,9 +128,25 @@ def main(argv: list[str] | None = None) -> int:
             args.database_url,
             data_dir=None if args.sql_only else args.data_dir,
             acceptance=args.acceptance,
+            changes_only=args.changes,
+            record=args.record,
         )
+        if args.json:
+            print(json.dumps(report))
+            return 0 if report["passed"] else 1
         if report["run_id"] is not None:
             print(f"Published run_id={report['run_id']} upper={report['window_upper']} (exclusive)")
+        print(f"Checked at {report['checked_at']} scope={report['scope']} "
+              f"checkpoint={report['checkpoint_status']} snapshot={report['snapshot_status']}")
+        if "check_id" in report:
+            print(f"Recorded check_id={report['check_id']}")
+        for name, counts in report["source_counts"].items():
+            details = " ".join(f"{key}={value}" for key, value in counts.items()) if counts else "unknown"
+            print(f"{name}: {details}")
+        if report["snapshot_status"] == "PENDING":
+            print("Run sync once the cutoff exceeds the pending timestamps, then repeat check.")
+        for diff in report["differences"]:
+            print(f"{diff['source']} {diff['id']} {diff['reason']} -> {diff['action']}")
         for c in report["checks"]:
             mark = "PASS" if c["passed"] else "FAIL"
             print(f"[{mark}] {c['check_name']} (failed_count={c['failed_count']})")

@@ -72,12 +72,17 @@ docker compose run --rm pipeline python -m commerce_hub check --acceptance
 | Lệnh | Phạm vi kiểm tra |
 |---|---|
 | `check --acceptance` | Nghiệm thu 10.000 đơn đã công bố. Cần đủ `orders.json`, `refunds.csv`, `manifest.json` và mọi trường do bộ sinh dữ liệu ghi vào manifest. |
-| `check` | Chạy 14 phép kiểm SQL, đối soát manifest nếu có và đối chiếu các mart khi có cả hai tệp nguồn. Dùng được với fixture ba đơn. |
+| `check` | Chạy 14 phép kiểm SQL và chẩn đoán ID lệch. Mặc định coi cặp tệp nguồn là snapshot đầy đủ để đối soát manifest và các mart. |
+| `check --changes` | Đối chiếu riêng các ID có mặt trong tệp thay đổi. Trạng thái toàn nguồn là `UNKNOWN`. |
+| `check --json` | Xuất kết quả máy đọc được. Lệnh `sync` cũng hỗ trợ `--json`. |
+| `check --record` | Ghi thêm một bản tóm tắt vào `ops.reconciliation_runs` sau khi kiểm tra. Cần quyền ghi và migration 005. |
 | `check --sql-only` | Kiểm tra SQL và đọc tổng số liệu trong PostgreSQL, bỏ qua tệp cục bộ. |
 
 Kết quả ghi `PASS`, `FAIL` hoặc `SKIP` cho từng phần. Lệnh trả mã 1 khi có lỗi. Với `--data-dir`, trỏ tới bản sao đầy đủ của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu ID và hash của từng phiên bản với staging, rồi so số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Khi lệch, xem tên mart, khóa, giá trị kỳ vọng và giá trị trong DB.
 
 Lệnh đọc checkpoint và các báo cáo trong cùng một giao dịch chỉ đọc. Mốc `upper` thuộc `run_id` công bố thành công gần nhất. Chỉ các phiên bản có `updated_at < upper` được tính vào báo cáo. Manifest mô tả toàn bộ tệp nguồn, kể cả các dòng chờ lượt sau. Xem [quy tắc tính KPI](docs/KPI_DEFINITIONS.md).
+
+Nếu thấy `checkpoint=PASS snapshot=PENDING`, hãy đợi mốc chốt vượt thời gian của bản đang chờ rồi chạy lại `sync`. Với đơn bị bỏ sót ngoài cửa sổ 48 giờ, dùng `sync --full` sau khi kiểm tra nguồn. Xem [cách đọc kết quả, đọc bù và tra lịch sử đối soát](docs/RECONCILIATION.md).
 
 Để theo dõi từng bước trên dashboard, [dựng Metabase](#thiết-lập-dashboard-trên-metabase) ngay sau lần nạp đầu, giữ bộ lọc mặc định và làm mới trang sau mỗi lượt.
 
