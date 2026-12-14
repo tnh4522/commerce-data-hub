@@ -475,7 +475,17 @@ def select_latest_orders(records: list[NormalizedOrder]) -> dict[str, Normalized
 
 
 def select_latest_refunds(records: list[NormalizedRefund]) -> dict[str, NormalizedRefund]:
-    return _select_latest(records)
+    latest = _select_latest(records)
+    # A correction can target another line, but the refund belongs to one order.
+    for refund in records:
+        current = latest[refund.refund_id]
+        if refund.order_id != current.order_id:
+            raise ValidationError(
+                f"Refund {refund.refund_id} cannot move from order {refund.order_id} to {current.order_id}",
+                entity_type="refund",
+                entity_id=refund.refund_id,
+            )
+    return latest
 
 
 def validate_refunds_against_orders(

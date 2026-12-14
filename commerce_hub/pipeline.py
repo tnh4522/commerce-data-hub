@@ -368,6 +368,15 @@ def run_sync(
                 refund for key, refund in merged_refunds.items()
                 if key not in existing_refunds or refund.updated_at > existing_refunds[key].updated_at
             ]
+            updated_orders = {order.order_id for order in orders_to_publish}
+            for refund in refunds_to_publish:
+                previous = existing_refunds.get(refund.refund_id)
+                if previous and previous.item_id != refund.item_id and refund.order_id not in updated_orders:
+                    raise ValidationError(
+                        f"Moving refund {refund.refund_id} from {previous.item_id} to {refund.item_id} "
+                        f"requires a newer version of order {refund.order_id} in the same batch",
+                        entity_type="refund", entity_id=refund.refund_id,
+                    )
 
             stage = "read_sql"
             quality_sql = (sql_dir / "003_quality_checks.sql").read_text(encoding="utf-8")
@@ -412,7 +421,6 @@ def run_sync(
                             run_id,
                         ),
                     )
-                    item_ids = [item.item_id for item in order.items]
                     for item in order.items:
                         cur.execute(
                             """
@@ -441,13 +449,6 @@ def run_sync(
                                 run_id,
                             ),
                         )
-                    cur.execute(
-                        """
-                        DELETE FROM stg.order_items
-                        WHERE order_id = %s AND NOT (item_id = ANY(%s))
-                        """,
-                        (order.order_id, item_ids),
-                    )
 
                 for refund in refunds_to_publish:
                     cur.execute(
@@ -458,7 +459,6 @@ def run_sync(
                         )
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (refund_id) DO UPDATE SET
-                            order_id = EXCLUDED.order_id,
                             item_id = EXCLUDED.item_id,
                             currency = EXCLUDED.currency,
                             status = EXCLUDED.status,
@@ -481,6 +481,18 @@ def run_sync(
                             refund.payload_hash,
                             run_id,
                         ),
+                    )
+
+                # Every retained line of a revised order was stamped with this
+                # run. Prune only after refunds have moved off the retired lines.
+                if orders_to_publish:
+                    cur.execute(
+                        """
+                        DELETE FROM stg.order_items i USING stg.orders o
+                        WHERE i.order_id = o.order_id AND o.published_run_id = %s
+                          AND i.published_run_id <> o.published_run_id
+                        """,
+                        (run_id,),
                     )
 
                 record_publication(

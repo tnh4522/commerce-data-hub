@@ -192,6 +192,19 @@ class CoreContractTests(unittest.TestCase):
                 select_latest_refunds(list(batch))
         self.assertEqual(select_latest_refunds([newer, original, original]), {newer.refund_id: newer})
 
+    def test_refund_id_stays_with_one_order_across_versions(self) -> None:
+        with (FIXTURES_DIR / "three_orders_refunds.csv").open(encoding="utf-8") as fh:
+            row = next(csv.DictReader(fh))
+        original = normalize_refund(row)
+        updated = dict(row, updated_at="2026-10-05T00:00:00Z")
+        moved = normalize_refund(dict(updated, item_id="REPLACEMENT"))
+        self.assertEqual(select_latest_refunds([moved, original]), {"REF000001": moved})
+        other_order = normalize_refund(dict(updated, order_id="ORD000002", item_id="ITM0000002"))
+        for batch in permutations([original, other_order]):
+            with self.assertRaisesRegex(ValidationError, "ORD000001.*ORD000002") as caught:
+                select_latest_refunds(list(batch))
+            self.assertEqual((caught.exception.entity_type, caught.exception.entity_id), ("refund", "REF000001"))
+
     def test_over_refund_rejected(self) -> None:
         raw_orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
         with (SCENARIOS_DIR / "over_refund.csv").open("r", newline="", encoding="utf-8") as fh:
