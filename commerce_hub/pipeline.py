@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -585,11 +585,14 @@ def run_check(
     sql_dir: Path = SQL_DIR,
     acceptance: bool = False,
     changes_only: bool = False,
+    require_current: bool = False,
     record: bool = False,
 ) -> dict[str, Any]:
     """Check one committed publication. With no data directory, run SQL checks only."""
     if changes_only and (acceptance or data_dir is None):
         raise ValueError("Changes require source files and cannot prove acceptance")
+    if require_current and (changes_only or data_dir is None):
+        raise ValueError("Requiring a current snapshot needs both source files")
     quality_sql = (sql_dir / "003_quality_checks.sql").read_text(encoding="utf-8")
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         with conn.cursor() as cur:
@@ -654,12 +657,26 @@ def run_check(
             status == "FAIL" for name, status in coverage.items() if name not in ("manifest.json", "acceptance")
         )
         checkpoint_status = "FAIL" if checkpoint_failed else "PASS"
-        if checkpoint_failed or coverage["manifest.json"] == "FAIL":
+        if checkpoint_failed or coverage["manifest.json"] == "FAIL" or result.history_status == "FAIL":
             snapshot_status = "DRIFT"
+        elif result.history_status != "PASS":
+            snapshot_status = "UNKNOWN"
         elif any(source and source["pending"] for source in result.sources.values()):
             snapshot_status = "PENDING"
         else:
             snapshot_status = "CURRENT"
+
+    # History governs replay safety independently of the checkpoint KPIs.
+    coverage["history"] = result.history_status
+    for issue in result.history_issues:
+        if issue.code != "UNVERIFIED_LEGACY":
+            reconciliation_errors.append(f"{issue.code}: {issue.message()}")
+    if acceptance and result.history_status != "PASS":
+        reconciliation_errors.append("Acceptance requires verified publication history")
+    if require_current:
+        coverage["require_current"] = "PASS" if snapshot_status == "CURRENT" else "FAIL"
+        if snapshot_status != "CURRENT":
+            reconciliation_errors.append(f"Required CURRENT snapshot, found {snapshot_status}")
 
     report = {
         "passed": not failed_checks and not reconciliation_errors,
@@ -667,6 +684,9 @@ def run_check(
         "scope": result.scope,
         "checkpoint_status": checkpoint_status,
         "snapshot_status": snapshot_status,
+        "history_status": result.history_status,
+        "history_issues": [asdict(issue) for issue in result.history_issues],
+        "history_note": result.history_note,
         "source_counts": result.sources,
         "differences": result.differences,
         "run_id": publication["run_id"] if publication else None,
@@ -680,18 +700,24 @@ def run_check(
     if record:
         # Append separately from the read-only snapshot. A concurrent sync may
         # have advanced the checkpoint, so never look up the run a second time.
-        with psycopg.connect(database_url) as audit:
-            report["check_id"] = audit.execute(
-                """
-                INSERT INTO ops.reconciliation_runs (
-                    run_id, window_upper, checked_at, scope, passed, checkpoint_status,
-                    snapshot_status, coverage, source_counts
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING check_id
-                """,
-                (report["run_id"], upper, checked_at, result.scope, report["passed"], checkpoint_status,
-                 snapshot_status, Jsonb(coverage), Jsonb(result.sources)),
-            ).fetchone()[0]
+        try:
+            with psycopg.connect(database_url) as audit:
+                check_id = audit.execute(
+                    """
+                    INSERT INTO ops.reconciliation_runs (
+                        run_id, window_upper, checked_at, scope, passed, checkpoint_status,
+                        snapshot_status, coverage, source_counts
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING check_id
+                    """,
+                    (report["run_id"], upper, checked_at, result.scope, report["passed"], checkpoint_status,
+                     snapshot_status, Jsonb(coverage), Jsonb(result.sources)),
+                ).fetchone()[0]
+        except psycopg.Error as exc:
+            report["passed"] = False
+            reconciliation_errors.append(f"RECORD_ERROR: could not confirm audit write ({exc.sqlstate or 'connection'})")
+        else:
+            report["check_id"] = check_id
     return report
 
 

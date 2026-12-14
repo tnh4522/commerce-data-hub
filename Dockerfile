@@ -15,6 +15,7 @@ COPY dashboard/ ./dashboard/
 COPY scenarios/ ./scenarios/
 COPY fixtures/ ./fixtures/
 COPY tests/ ./tests/
+COPY scripts/benchmark.py ./scripts/
 
 RUN pip install --no-cache-dir --no-deps -e .
 

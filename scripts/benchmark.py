@@ -49,7 +49,7 @@ CHECK = CONNECT + """
 from commerce_hub.__main__ import main
 
 os.environ["DATABASE_URL"] = url
-sys.exit(main(["check", "--acceptance"]))
+sys.exit(main(["check", "--acceptance", "--require-current", "--json"]))
 """
 
 
@@ -78,8 +78,8 @@ def trial_rows(trial, source):
         wall = time.perf_counter() - start
         result = json.loads(output)
 
-        report = compose(*command, CHECK, database)
-        totals = json.loads(report.split("DB totals: ")[-1])
+        report = json.loads(compose(*command, CHECK, database))
+        totals = report["db_totals"]
         manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
         if totals["net_sales_cents"] != manifest["net_sales_cents"]:
             sys.exit("The source has changes beyond the published cutoff. Repeat with synchronized clocks.")

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
+import tempfile
 import unittest
+from contextlib import redirect_stderr
 from decimal import Decimal
 from itertools import permutations
 from pathlib import Path
+from unittest.mock import patch
 
+from commerce_hub.__main__ import main
 from commerce_hub.core import (
     ValidationError,
     VersionConflictError,
@@ -19,9 +24,33 @@ from commerce_hub.core import (
     select_latest_orders,
     select_latest_refunds,
 )
+from scripts import benchmark
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
+
+
+class CheckCommandTests(unittest.TestCase):
+    def test_require_current_rejects_partial_modes(self) -> None:
+        for flag in ("--sql-only", "--changes"):
+            with self.subTest(flag=flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main(["check", "--require-current", flag])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_benchmark_consumes_json_without_parsing_human_output(self) -> None:
+        sync = {"orders_fetched": 10000, "refunds_fetched": 903, "new_raw": 10903,
+                "orders_published": 10000, "refunds_published": 903, "pipeline_s": 1}
+        totals = {"net_sales_cents": 86270000}
+        report = {"db_totals": totals, "passed": True, "snapshot_status": "CURRENT", "history_status": "PASS"}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / "manifest.json").write_text(json.dumps(totals), encoding="utf-8")
+            with patch.object(benchmark, "compose", side_effect=["", json.dumps(sync), json.dumps(report)]) as run:
+                row = next(benchmark.trial_rows(1, source))
+            self.assertEqual(row["net_sales_cents"], totals["net_sales_cents"])
+            command = run.call_args.args[-2]
+            for flag in ("--json", "--acceptance", "--require-current"):
+                self.assertIn(flag, command)
 
 
 class CoreContractTests(unittest.TestCase):

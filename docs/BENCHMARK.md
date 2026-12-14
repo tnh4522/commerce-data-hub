@@ -58,7 +58,7 @@ docker compose up -d --wait postgres mock-api
 python scripts/benchmark.py
 ```
 
-The [runner](../scripts/benchmark.py) creates three uniquely named databases as `hub_admin` and mounts a temporary source copy for each trial. It appends five refunds with seed `9999` and waits two seconds because the publication cutoff is exclusive. It checks row counts and compares the published net with the **whole** manifest in addition to the cutoff-aware acceptance checks. A refund recorded in raw at the exact cutoff could otherwise pass reconciliation while awaiting publication.
+The [runner](../scripts/benchmark.py) creates three uniquely named databases as `hub_admin` and mounts a temporary source copy for each trial. It appends five refunds with seed `9999` and waits two seconds because the publication cutoff is exclusive. The runner now calls `check --acceptance --require-current --json`, reads `db_totals`, checks row counts and compares the published net with the **whole** manifest. Pending rows stop the benchmark even when the checkpoint totals match.
 
 Expect nine rows in `measurements.csv` plus a header. Save that file before repeating. To measure the baseline, copy the same runner and [Compose override](../scripts/benchmark.compose.yml) into a clean checkout of `8e2bf7d` and repeat with a new project name.
 
