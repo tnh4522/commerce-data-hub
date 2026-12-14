@@ -9,6 +9,16 @@ Lần `sync` đầu tiên sau khi cập nhật sẽ chạy [migration 004](../sq
 - `raw.item_owners` giữ mã đơn đầu tiên đã biết của mỗi `item_id`. Xóa dòng khỏi đơn vẫn giữ quan hệ này. Chuyển dòng sang đơn khác gây `VALIDATION_ERROR`. Khi gặp xung đột, tra `ops.quarantine` theo `run_id`, sửa nguồn rồi chạy lại.
 - Chỉ các phiên bản thực sự ghi vào staging mới được ghi vào lịch sử. Lịch sử, staging, kết quả kiểm định thành công và checkpoint cùng commit. Nếu công bố thất bại, bản sửa của phiên bản chưa từng công bố có thể dùng lại thời điểm cũ. Khi sửa phiên bản đã công bố, nguồn phải cấp `updated_at` mới hơn.
 
+### Thay dòng hàng đã có khoản hoàn
+
+Một `refund_id` chỉ thuộc một đơn. Có thể sửa `item_id` của khoản hoàn đã công bố khi cùng lô có đủ hai phiên bản với `updated_at` mới hơn bản tương ứng trong staging. Cả hai phải lọt vào cửa sổ đồng bộ. Dòng đích phải thuộc chính đơn đó. Việc chỉ thay số tiền hoặc trạng thái hoàn vẫn tuân theo quy tắc phiên bản thông thường.
+
+Ví dụ với [ba đơn mẫu](../fixtures/three_orders_orders.json), thay `ITM0000001` của `ORD000001` bằng `REPLACEMENT`. Trong [CSV hoàn tiền](../fixtures/three_orders_refunds.csv), giữ mã `REF000001`, đơn và số tiền 600 cent, đổi dòng sang `REPLACEMENT`. Đặt `updated_at` của cả đơn và khoản hoàn là `2026-10-05T00:00:00Z` sau khi nạp bản gốc với mốc chốt cùng thời điểm. Khởi động lại mock API và đồng bộ với mốc chốt sau thời điểm này. Nếu đơn đã nằm ngoài cửa sổ 48 giờ, dùng `sync --full`.
+
+Pipeline kiểm tra trạng thái cuối của toàn lô trước khi ghi. Mọi khoản hoàn đã biết vẫn cần dòng hợp lệ, kể cả khi CSV thiếu mã hoàn hoặc bản sửa đang chờ. Chỉ các khoản hoàn thành công được cộng vào hạn mức của dòng đích. Khi ghi, pipeline thêm dòng đích, chuyển tham chiếu rồi mới xóa dòng cũ trong các đơn vừa cập nhật. Chủ của mã cũ vẫn nằm trong `raw.item_owners`.
+
+Nếu lô bị từ chối, xem `source_id`, `error_code` và `error_message` trong `ops.quarantine`. Đối chiếu tất cả khoản hoàn liên quan trước khi thử lại. Khi cần quay lại image cũ, giữ nguyên lịch sử và bản nguồn trước thay đổi, tạm dừng các lô cần chuyển tham chiếu vì image cũ có thể xóa dòng quá sớm.
+
 ### Lần nhận có thời gian nguồn sai
 
 Nếu API trả đơn có ID hợp lệ nhưng `updated_at` sai, pipeline giữ đơn gây lỗi và dừng ở `EXTRACT_ERROR`. Với CSV, lỗi thời gian nguồn được phát hiện khi chuẩn hóa. Từ phiên bản 4, mỗi payload sai thời gian có `source_updated_at IS NULL`, nhận diện theo loại nguồn, ID và hash. Mỗi lượt nhận có một liên kết riêng với thời điểm ghi nhận trong database. Truy vấn bằng tài khoản sở hữu schema.

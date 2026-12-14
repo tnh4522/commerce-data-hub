@@ -78,6 +78,8 @@ refund_id,order_id,item_id,currency,status,amount_cents,refunded_at,updated_at
 
 `status` thuộc `succeeded`, `pending`, `failed`; chỉ succeeded ảnh hưởng tiền. Tất cả bản ghi hoàn tiền phải tham chiếu dòng của một đơn đã thanh toán, đúng currency và có thời điểm không trước payment. Refund trong MVP là tiền hàng, không gồm hoàn thuế hoặc shipping. Tổng succeeded refund trên một dòng không vượt giá trị hàng hóa ròng của dòng.
 
+Mỗi `refund_id` gắn với một `order_id`. Khi sửa `item_id` của khoản hoàn đã công bố, gửi cùng lô bản mới hơn của đơn và bản mới hơn của khoản hoàn. Dòng đích phải thuộc snapshot mới của chính đơn đó. Thiếu một mã hoàn trong CSV không xóa khoản hoàn đã công bố. Xem [quy tắc thay dòng và cách phục hồi](docs/ACCEPTED_HISTORY.md#thay-dòng-hàng-đã-có-khoản-hoàn).
+
 ### Nguyên tắc phiên bản
 
 Nguồn phải cập nhật `updated_at` khi payload thay đổi. Cùng ID, cùng thời điểm nhưng payload khác nhau là xung đột; pipeline dừng công bố dữ liệu để tránh lựa chọn tùy ý. Bản cũ đến sau không ghi đè bản mới. Cùng bản lặp lại được xử lý an toàn.
@@ -187,11 +189,11 @@ Nguồn mock là snapshot bất biến trong một process. Khi thay file orders
 
 ### Publish trong một transaction
 
-1. Upsert orders mới hơn.
-2. Upsert items thuộc snapshot mới; xóa item không còn trong snapshot đó.
-3. Upsert refunds mới hơn.
-4. Chạy 14 SQL quality checks và kiểm tra FK.
-5. Ghi kết quả kiểm tra, checkpoint=upper và trạng thái success.
+1. Ghi các đơn mới hoặc có phiên bản mới hơn cùng toàn bộ dòng của từng đơn. Gắn `published_run_id` hiện tại cho cả dòng được giữ lại.
+2. Ghi các khoản hoàn mới hoặc có phiên bản mới hơn, kể cả thay đổi tham chiếu dòng hợp lệ.
+3. Chỉ xóa dòng thuộc đơn vừa cập nhật mà không được ghi ở lượt này. Khóa ngoại có hiệu lực trong suốt giao dịch.
+4. Ghi lịch sử công bố và chủ dòng, rồi chạy 14 phép kiểm SQL.
+5. Ghi kết quả kiểm tra, checkpoint và trạng thái thành công.
 6. Commit đồng thời.
 
 Nếu lỗi, rollback staging/checkpoint; raw đã lưu và metadata lỗi vẫn được giữ riêng. Mỗi truy vấn BI thấy trạng thái đã commit theo cơ chế transaction của PostgreSQL [6]. Các thẻ dashboard chạy truy vấn riêng có thể nằm hai phía của một lần commit; nếu cần snapshot nhất quán cho toàn bộ dashboard, mở rộng bằng publication version và bộ lọc version.

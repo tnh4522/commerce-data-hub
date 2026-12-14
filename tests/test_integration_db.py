@@ -25,6 +25,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 from commerce_hub.__main__ import main
+from commerce_hub.core import canonical_payload_hash, read_refunds_csv
 from commerce_hub.generate import build_manifest, generate_dataset
 from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.mock_api import create_server
@@ -573,6 +574,147 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 self.assertIn("amount_cents", error)
             path.write_text(original, encoding="utf-8")
             run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+
+    def _prepare_item_replacement(self) -> int:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        orders[0]["updated_at"] = BASE_TIME.isoformat()
+        orders[0]["items"][0]["item_id"] = "REPLACEMENT"
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        refunds = self.tmp_dir / "refunds.csv"
+        moved = refunds.read_text(encoding="utf-8").replace("ITM0000001", "REPLACEMENT")
+        refunds.write_text(moved.replace("2026-10-02T05:05:00Z", BASE_TIME.isoformat()), encoding="utf-8")
+        return first.run_id
+
+    def test_atomic_item_replacement_keeps_one_refund_and_original_owner(self) -> None:
+        first = self._prepare_item_replacement()
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((second.orders_published, second.refunds_published, second.new_raw_versions), (1, 1, 2))
+            report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+            self.assertTrue(report["passed"], report["reconciliation_errors"])
+            self.assertEqual((report["run_id"], report["snapshot_status"]), (second.run_id, "CURRENT"))
+            self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+            replay = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
+            self.assertEqual((replay.orders_published, replay.refunds_published, replay.new_raw_versions), (0, 0, 0))
+
+        with psycopg.connect(self.db_url) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT refund_id, order_id, item_id, amount_cents, published_run_id FROM stg.refunds"
+            ).fetchall(), [("REF000001", "ORD000001", "REPLACEMENT", 600, second.run_id)])
+            self.assertEqual(conn.execute(
+                "SELECT item_id, published_run_id FROM stg.order_items ORDER BY order_id"
+            ).fetchall(), [("REPLACEMENT", second.run_id), ("ITM0000002", first), ("ITM0000003", first)])
+            self.assertEqual(conn.execute(
+                "SELECT item_id, first_known_run_id FROM raw.item_owners WHERE order_id='ORD000001' ORDER BY item_id"
+            ).fetchall(), [("ITM0000001", first), ("REPLACEMENT", second.run_id)])
+            self.assertEqual(conn.execute(
+                """SELECT source_id, array_agg(published_run_id ORDER BY source_updated_at)
+                   FROM raw.accepted_versions WHERE source_id IN ('ORD000001','REF000001')
+                   GROUP BY source_id ORDER BY source_id"""
+            ).fetchall(), [(key, [first, second.run_id]) for key in ("ORD000001", "REF000001")])
+        with psycopg.connect(
+            self.db_url, user="hub_reader", password=os.environ.get("READER_PASSWORD", "hub_reader_password")
+        ) as reader:
+            products = reader.execute((DASHBOARD_DIR / "04_product_sales_sku.sql").read_text(encoding="utf-8"))
+            self.assertEqual([row[3:] for row in products if row[0] == "SKU-001"], [(18, 6, 12)])
+
+    def _assert_replacement_rejected(
+        self, api: _ApiServerContext, code: str, source: str, key: str, reason: str, **options
+    ) -> None:
+        raw = "SELECT source_id, payload_hash, first_seen_run_id FROM raw.records"
+        with psycopg.connect(self.db_url) as conn:
+            before = conn.execute(raw).fetchall()
+        self._assert_failed_sync(api, code, **options)
+        with psycopg.connect(self.db_url) as conn:
+            run, new, orders, refunds = conn.execute(
+                """SELECT run_id, new_raw_versions, orders_published, refunds_published
+                   FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 1"""
+            ).fetchone()
+            self.assertEqual((orders, refunds), (0, 0))
+            error, = conn.execute(
+                "SELECT source_type, source_id, error_message FROM ops.quarantine WHERE run_id=%s", (run,)
+            ).fetchall()
+            self.assertEqual(error[:2], (source, key))
+            self.assertIn(reason, error[2])
+            # Each fixture contains three orders. Unchanged orders are already in raw.
+            rows = json.loads((self.tmp_dir / "orders.json").read_text(encoding="utf-8"))
+            rows.extend(read_refunds_csv(self.tmp_dir / "refunds.csv"))
+            hashes = {(r.get("refund_id", r["order_id"]), canonical_payload_hash(r)) for r in rows}
+            added = hashes - {(source_id, digest) for source_id, digest, _ in before}
+            self.assertEqual(new, len(added))
+            self.assertCountEqual(conn.execute(raw).fetchall(), before + [(k, h, run) for k, h in added])
+
+    def test_replacement_rejects_missing_invalid_and_conflicting_refunds(self) -> None:
+        self._prepare_item_replacement()
+        path = self.tmp_dir / "refunds.csv"
+        header, moved = path.read_text(encoding="utf-8").splitlines()
+        other = moved.replace("REPLACEMENT", "ITM0000002")
+        excess = moved.replace("REF000001", "EXTRA").replace(",600,", ",1201,")
+        cases = [
+            ("omitted", [], "ITM0000001 not in order"),
+            ("not moved", [moved.replace("REPLACEMENT", "ITM0000001")], "ITM0000001 not in order"),
+            ("pending", [moved.replace(BASE_TIME.isoformat(), NEXT_TIME.isoformat())], "ITM0000001 not in order"),
+            ("foreign item", [other], "ITM0000002 not in order"),
+            ("foreign order", [other.replace("ORD000001", "ORD000002")], "ORD000002"),
+        ]
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            for name, rows, reason in cases:
+                with self.subTest(name=name):
+                    path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+                    self._assert_replacement_rejected(api, "VALIDATION_ERROR", "refund", "REF000001", reason)
+            path.write_text("\n".join([header, moved, excess]), encoding="utf-8")
+            self._assert_replacement_rejected(api, "VALIDATION_ERROR", "order_item", "REPLACEMENT", "Over-refund")
+            path.write_text("\n".join([header, moved, moved.replace(",600,", ",500,")]), encoding="utf-8")
+            self._assert_replacement_rejected(api, "VERSION_CONFLICT", "refund", "REF000001", "Version conflict")
+
+    def test_refund_line_change_requires_a_new_order_version_in_the_batch(self) -> None:
+        # Both lines exist and can cover the refund. An isolated CSV edit must
+        # still wait for the corresponding order revision.
+        path = self.tmp_dir / "orders.json"
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        item = orders[0]["items"][0]
+        item.update(quantity=1, discount_cents=100)
+        orders[0]["items"].append(dict(item, item_id="SECOND"))
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            refunds = self.tmp_dir / "refunds.csv"
+            moved = refunds.read_text(encoding="utf-8").replace("ITM0000001", "SECOND")
+            refunds.write_text(moved.replace("2026-10-02T05:05:00Z", BASE_TIME.isoformat()), encoding="utf-8")
+            self._assert_replacement_rejected(
+                api, "VALIDATION_ERROR", "refund", "REF000001", "newer version of order ORD000001", full=True
+            )
+        orders[0]["updated_at"] = "2026-10-05T01:00:00Z"
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+        self.assertEqual((fixed.orders_published, fixed.refunds_published, fixed.new_raw_versions), (1, 1, 1))
+        self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
+
+    def test_replacement_sql_failure_rolls_back_and_retries_existing_raw(self) -> None:
+        self._prepare_item_replacement()
+        sql_dir = self.tmp_dir / "sql"
+        shutil.copytree(ROOT_DIR / "sql", sql_dir)
+        (sql_dir / "003_quality_checks.sql").write_text("""
+            DO $$ BEGIN
+                IF EXISTS (SELECT 1 FROM stg.refunds WHERE item_id='REPLACEMENT')
+                   AND NOT EXISTS (SELECT 1 FROM stg.order_items WHERE item_id='ITM0000001')
+                   AND EXISTS (SELECT 1 FROM raw.item_owners WHERE item_id='REPLACEMENT') THEN
+                    RAISE EXCEPTION 'failure after refund replacement';
+                END IF;
+            END $$;
+        """, encoding="utf-8")
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            self._assert_replacement_rejected(
+                api, "PUBLISH_ERROR", "batch", "publish", "failure after refund replacement", sql_dir=sql_dir
+            )
+            recovered = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((recovered.orders_published, recovered.refunds_published, recovered.new_raw_versions),
+                             (1, 1, 0))
+        self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
 
     def test_item_id_cannot_be_reused_by_another_order(self) -> None:
         path = self.tmp_dir / "orders.json"
