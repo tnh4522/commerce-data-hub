@@ -26,6 +26,7 @@ from commerce_hub.generate import build_manifest, generate_dataset
 from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.mock_api import create_server
 from commerce_hub.pipeline import PipelineFailureError, init_schema, run_check, run_sync
+from dashboard.provision import cards
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT_DIR / "fixtures"
@@ -91,6 +92,70 @@ class DatabaseIntegrationTests(unittest.TestCase):
         with redirect_stdout(output):
             code = main(["check", "--database-url", self.db_url, "--data-dir", str(self.tmp_dir), *flags])
         return code, output.getvalue()
+
+    def test_dashboard_reader_filters_and_last_publication(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            published = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
+
+        with psycopg.connect(
+            self.db_url, user="hub_reader", password=os.environ.get("READER_PASSWORD", "hub_reader_password")
+        ) as reader:
+            self.assertEqual(reader.execute("SELECT current_user").fetchone(), ("hub_reader",))
+            self.assertEqual(reader.execute(
+                "SELECT has_table_privilege('stg.orders', 'UPDATE'), has_schema_privilege('raw', 'USAGE')"
+            ).fetchone(), (False, False))
+            files = sorted(DASHBOARD_DIR.glob("*.sql"))
+            self.assertEqual(len(files), 6)
+            for path in files:
+                self.assertIsNotNone(reader.execute(path.read_text(encoding="utf-8")).fetchone(), path.name)
+
+            # Bind the same template variables that Metabase supplies to each dashboard card.
+            definitions = list(cards())
+            self.assertEqual(len(definitions), 14)
+
+            def results(channel="all", start="2026-09-01", end="2026-11-30"):
+                values = {"channel": channel, "date_from": start, "date_to": end}
+                output = {}
+                for _, title, sql, *_ in definitions:
+                    for key in values:
+                        sql = sql.replace("{{" + key + "}}", f"%({key})s")
+                    output[title] = reader.execute(sql, values).fetchall()
+                return output
+
+            all_channels = results()
+            self.assertEqual(all_channels["Net sales"], [(42,)])
+            self.assertEqual(all_channels["Merchandise"], [(48,)])
+            self.assertEqual(all_channels["Refunds"], [(6,)])
+            latest, = all_channels["Latest sync and current publication"]
+            self.assertGreater(latest[0], published.run_id)
+            self.assertEqual(latest[1:3], ("failed", published.run_id))
+            self.assertIsNotNone(latest[3])
+            self.assertEqual(latest[4], 1)
+            differences = all_channels["Staging minus marts (orders and USD cents)"]
+            self.assertEqual(len(differences), 3)
+            for _, orders, merchandise, refunds, net in differences:
+                self.assertIn(orders, (None, 0))
+                self.assertEqual((merchandise, refunds, net), (0, 0, 0))
+
+            for channel, net, count in [("web", 22, 2), ("marketplace", 20, 1)]:
+                with self.subTest(channel=channel):
+                    filtered = results(channel)
+                    self.assertEqual(filtered["Net sales"], [(net,)])
+                    self.assertEqual(filtered["Net sales by channel (USD)"], [(channel, net)])
+                    self.assertEqual(filtered["Cohort orders"], [(count,)])
+                    self.assertEqual(sum(row[-1] for row in filtered["Products by original paid date (USD)"]), net)
+
+            refund_day = results(start="2026-10-02", end="2026-10-02")
+            self.assertEqual(refund_day["Net sales"], [(-6,)])
+            self.assertEqual(refund_day["Paid orders"], [(0,)])
+            paid_day = results(start="2026-09-30", end="2026-09-30")
+            self.assertEqual(paid_day["AOV after refunds"], [(12,)])
+            empty = results(start="2026-09-01", end="2026-09-01")
+            for name in ("AOV before refunds", "AOV after refunds", "Orders refunded"):
+                self.assertEqual(empty[name], [])
+            self.assertEqual(empty["Daily net sales by channel (USD)"], [])
+            self.assertEqual(empty["Products by original paid date (USD)"], [])
 
     def test_acceptance_requires_complete_10000_order_snapshot(self) -> None:
         manifest = generate_dataset(self.tmp_dir, num_orders=10_000, seed=20261213)
@@ -405,14 +470,8 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertEqual(check1["db_totals"]["total_succeeded_refund_cents"], 600)
             self.assertEqual(check1["db_totals"]["net_sales_cents"], 4200)
 
-            # Verify all 6 dashboard SQL queries execute cleanly
             with psycopg.connect(self.db_url, row_factory=dict_row) as conn:
                 with conn.cursor() as cur:
-                    for sql_file in sorted(DASHBOARD_DIR.glob("*.sql")):
-                        cur.execute(sql_file.read_text(encoding="utf-8"))
-                        rows = cur.fetchall()
-                        self.assertGreater(len(rows), 0, msg=f"{sql_file.name} returned 0 rows")
-
                     # Verify Vietnam timezone split for ORD000002 (2026-09-30T18:00Z -> 2026-10-01 VN)
                     cur.execute(
                         """

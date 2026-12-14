@@ -10,7 +10,7 @@ Pipeline dữ liệu tích hợp (Orders API + Refunds CSV -> PostgreSQL 17 -> M
 4. `sql/001_schema.sql`: Định nghĩa các schema `raw`, `stg`, `mart`, `ops`, ràng buộc khóa/grain và quyền đọc `hub_reader`.
 5. `commerce_hub/pipeline.py`: Advisory lock, lưu `raw.records` không ghi đè `first_seen_run_id`, kiểm định và công bố trong một transaction cùng `ops.checkpoints`.
 6. `sql/002_marts.sql` & `sql/003_quality_checks.sql`: Các view tổng hợp không nhân bản số tiền và 14 bài kiểm tra chất lượng SQL.
-7. `dashboard/`: 6 truy vấn SQL phục vụ Metabase (Sales Overview, Daily Net Sales, Cohort KPIs, Product SKU, Data Operations, Reconciliation).
+7. `dashboard/` gồm 6 truy vấn SQL và [script dựng dashboard](dashboard/provision.py) với 14 thẻ trên 3 trang Metabase.
 8. `fixtures/` & `scenarios/`: Bộ fixture 3 đơn hàng kiểm tra tay và các kịch bản lỗi (`over_refund.csv`, `orphan_refund.csv`, `version_conflict_orders.json`).
 9. `tests/`: Unit tests (`test_core.py`, `test_http_client.py`, `test_generate.py`) và PostgreSQL integration tests (`test_integration_db.py`).
 
@@ -26,6 +26,11 @@ python -m commerce_hub generate --data-dir data --orders 10000 --seed 20261213
 
 ```bash
 cp .env.example .env
+```
+
+Đặt `READER_PASSWORD` trong `.env` trước khi tạo volume PostgreSQL mới. Compose dùng giá trị này để tạo tài khoản đọc `hub_reader` và cấu hình kết nối Metabase.
+
+```bash
 docker compose up -d --build postgres mock-api
 ```
 
@@ -103,13 +108,16 @@ python -m unittest -v tests.test_core tests.test_generate tests.test_http_client
 Để chạy cả bài bảo vệ reset và bài lifecycle, mở một phiên PowerShell ở thư mục gốc. Tạo PostgreSQL 17 dùng một lần trên cổng local 55432.
 
 ```powershell
-docker run --rm --detach --name commerce-pr-db -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=local-bootstrap postgres:17
+$env:READER_PASSWORD = 'ci-reader'
+docker run --rm --detach --name commerce-pr-db -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=local-bootstrap -e READER_PASSWORD postgres:17
 docker exec commerce-pr-db pg_isready -h 127.0.0.1 -U postgres -d postgres
 ```
 
-Khi `pg_isready` trả `accepting connections`, chạy cùng [script khởi tạo](tests/ci_databases.sql) và hai module test như CI. Script dùng một lần trên cluster mới.
+Khi `pg_isready` trả `accepting connections`, chạy hai script khởi tạo theo thứ tự dưới đây trên cluster mới. Bộ test đăng nhập riêng bằng `hub_reader` để kiểm tra sáu câu SQL và các thẻ dashboard.
 
 ```powershell
+docker cp docker/init-db.sql commerce-pr-db:/tmp/init-db.sql
+docker exec commerce-pr-db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/init-db.sql
 docker cp tests/ci_databases.sql commerce-pr-db:/tmp/ci_databases.sql
 docker exec commerce-pr-db psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/ci_databases.sql
 $env:TEST_DATABASE_URL = 'postgresql://commerce_ci:ci-test@127.0.0.1:55432/commerce_test'
@@ -130,11 +138,23 @@ docker compose run --rm --build pipeline python -m unittest discover -s tests -v
 
 ## Thiết lập Dashboard trên Metabase
 
-1. Mở Metabase tại `http://localhost:3000`.
-2. Thêm kết nối PostgreSQL tới host `postgres`, port `5432`, database `commerce`, user `hub_reader`, password `hub_reader_password`.
-3. Tạo 6 SQL questions từ thư mục `dashboard/` (`01_sales_overview_kpis.sql` đến `06_reconciliation.sql`), chạy thử với date constants để đối soát.
-4. Thay phần `params` CTE sang biến Metabase: `{{date_from}}::date`, `{{date_to}}::date`, `NULLIF({{channel}}, 'all')::text` (đặt giá trị mặc định cho date và `all` cho channel).
-5. Gắn date filter riêng cho tab **Sales Overview** (event date) và tab **Orders & Products** (original paid-order cohort date).
+Compose ghim Metabase `v0.65.9.4`. Sau lần `sync` thành công, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
+
+```bash
+docker compose run --rm --no-deps --build pipeline python dashboard/provision.py
+```
+
+Nhập email và mật khẩu quản trị Metabase tại lời nhắc. Script tạo kết nối **Commerce Hub (hub_reader)**, xác nhận tài khoản PostgreSQL đang dùng, rồi tạo bộ sưu tập và dashboard **Commerce Data Hub**. Mở đường dẫn `/dashboard/<id>` được in ra ở địa chỉ Metabase trên. Chạy lại lệnh để cập nhật truy vấn, bố cục và bộ lọc của dashboard do script quản lý. Nếu muốn tự chỉnh sửa, hãy tạo bản sao trước.
+
+Với volume PostgreSQL đã tồn tại, dùng mật khẩu hiện tại của `hub_reader` trong `.env`. Muốn đổi mật khẩu, chạy `docker compose exec postgres psql -U hub_admin -d commerce` với tên quản trị và database tương ứng, nhập `\password hub_reader`, rồi cập nhật `.env` và kết nối đã có trong Metabase. Script khởi tạo PostgreSQL chỉ chạy khi tạo volume.
+
+| Trang | Bộ lọc và cách đọc |
+|---|---|
+| Sales Overview | Chọn khoảng **Event date** theo ngày thanh toán hoặc phát sinh hoàn tiền tại Việt Nam. Các thẻ hiển thị số đơn đã thanh toán, tiền hàng, hoàn tiền và doanh số ròng. Hai biểu đồ so sánh doanh số theo ngày và theo kênh. |
+| Orders & Products | **Paid date** chọn nhóm đơn theo ngày thanh toán gốc. AOV sau hoàn gồm mọi khoản hoàn thành công đã biết. Số lượng theo SKU là số bán ra. |
+| Data Operations | **Latest run** là lượt chạy mới nhất. **Published run** là lượt mà checkpoint đang trỏ tới. Xem số dòng bị cách ly, lịch sử chạy và chênh lệch giữa staging với từng mart theo cent. Số đơn chỉ đối soát với báo cáo cohort. |
+
+Hai trang kinh doanh dùng chung bộ lọc **Channel** gồm `all`, `web`, `marketplace`. Bộ lọc ngày riêng của từng trang mặc định từ 01/09 đến 30/11/2026. Với [fixture ba đơn](docs/KPI_DEFINITIONS.md), doanh số ròng lần lượt là 42, 22 và 20 USD. Chọn cả hai đầu khoảng ngày sự kiện là 02/10 để thấy −6 USD. Đặt lại kênh `all`, chọn ngày thanh toán 30/09 để thấy AOV sau hoàn 12 USD. Khoảng ngày trống cho 0 đơn và AOV trống. Sau một lượt hoàn vượt mức, **Latest run** hiển thị `failed` và **Published run** vẫn trỏ tới lượt thành công trước đó.
 
 ## Tài liệu tham khảo thêm
 

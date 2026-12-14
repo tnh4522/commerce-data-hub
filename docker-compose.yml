@@ -5,6 +5,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-hub_admin}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hub_admin_password}
       POSTGRES_DB: ${POSTGRES_DB:-commerce}
+      READER_PASSWORD: ${READER_PASSWORD:-hub_reader_password}
     ports:
       - "5432:5432"
     volumes:
@@ -36,6 +37,8 @@ services:
       TEST_DATABASE_URL: ${TEST_DATABASE_URL:-postgresql://hub_admin:hub_admin_password@postgres:5432/commerce_test}
       API_BASE_URL: ${API_BASE_URL:-http://mock-api:8080}
       DATA_DIR: /app/data
+      READER_PASSWORD: ${READER_PASSWORD:-hub_reader_password}
+      POSTGRES_DB: ${POSTGRES_DB:-commerce}
     volumes:
       - ./data:/app/data
       - ./scenarios:/app/scenarios:ro
@@ -63,7 +66,7 @@ services:
       retries: 10
 
   metabase:
-    image: metabase/metabase:latest
+    image: metabase/metabase:v0.65.9.4@sha256:01a2ae58116243d53aec7989cc51f8d650582ea4c8a9104320f9e3ad2201a031
     ports:
       - "3000:3000"
     environment:
