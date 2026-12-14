@@ -1,0 +1,6 @@
+# The runner and the mock API only need the internal Compose network.
+services:
+  postgres:
+    ports: !reset []
+  mock-api:
+    ports: !reset []
