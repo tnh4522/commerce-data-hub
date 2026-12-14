@@ -130,7 +130,14 @@ def parse_utc_timestamp(value: Any, *, field_name: str, entity_type: str, entity
             entity_type=entity_type,
             entity_id=entity_id,
         )
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValidationError(
+            f"Timestamp '{field_name}' is outside the UTC range",
+            entity_type=entity_type,
+            entity_id=entity_id,
+        ) from exc
 
 
 def require_non_empty_str(value: Any, *, field_name: str, entity_type: str, entity_id: str) -> str:
@@ -151,16 +158,20 @@ def require_int(
     entity_id: str,
     min_value: int = 0,
 ) -> int:
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.removeprefix("-").isdecimal():
+            try:
+                value = int(text)
+            except ValueError:
+                # Python can also reject excessively long decimal strings.
+                pass
     if isinstance(value, bool) or not isinstance(value, int):
-        # Allow string integers from CSV if they are exact base-10 integers
-        if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-            value = int(value.strip())
-        else:
-            raise ValidationError(
-                f"Field '{field_name}' must be an integer, got {value!r}",
-                entity_type=entity_type,
-                entity_id=entity_id,
-            )
+        raise ValidationError(
+            f"Field '{field_name}' must be an integer",
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
     if value < min_value:
         raise ValidationError(
             f"Field '{field_name}' must be >= {min_value}, got {value}",
@@ -172,9 +183,9 @@ def require_int(
 
 def normalize_order(raw: dict[str, Any]) -> NormalizedOrder:
     """Validate and normalize a raw order dictionary."""
-    order_id = str(raw.get("order_id") or "").strip()
-    if not order_id:
-        raise ValidationError("Order missing 'order_id'", entity_type="order", entity_id="<unknown>")
+    order_id = require_non_empty_str(
+        raw.get("order_id"), field_name="order_id", entity_type="order", entity_id="<unknown>"
+    )
 
     customer_id = require_non_empty_str(
         raw.get("customer_id"), field_name="customer_id", entity_type="order", entity_id=order_id

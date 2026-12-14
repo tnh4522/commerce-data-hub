@@ -11,22 +11,30 @@ import urllib.request
 from datetime import datetime
 from typing import Any, Callable
 
-from commerce_hub.core import ValidationError, parse_utc_timestamp
+from commerce_hub.orders_contract import (
+    ApiContractError,
+    InvalidOrderTimestamp as InvalidOrderTimestamp,
+    SnapshotError,
+    order_key,
+)
 
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404})
 
 
-class ApiContractError(RuntimeError):
-    """Raised on non-retryable HTTP 4xx contract/auth errors or invalid pagination."""
-
-
-class InvalidOrderTimestamp(ApiContractError):
-    """Keep the rejected order for raw diagnostics without accepting its page."""
-
-    def __init__(self, order: dict[str, Any], reason: str):
-        super().__init__(reason)
-        self.order = order
+def _snapshot_failure(exc: urllib.error.HTTPError) -> SnapshotError | None:
+    """Trust only known diagnostics. Never include the response body in logs."""
+    try:
+        body = json.loads(exc.read(4096))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict) or body.get("code") not in SnapshotError.CODES:
+        return None
+    oid = body.get("order_id")
+    field = body.get("field")
+    if field not in SnapshotError.FIELDS or (oid is not None and (not isinstance(oid, str) or not oid.strip())):
+        return None
+    return SnapshotError(body["code"], oid, field)
 
 
 class ApiRetryExhaustedError(RuntimeError):
@@ -89,10 +97,15 @@ class OrdersApiClient:
                     return json.loads(body)
             except urllib.error.HTTPError as exc:
                 code = exc.code
-                if code in NON_RETRYABLE_STATUS_CODES or code not in RETRYABLE_STATUS_CODES:
-                    raise ApiContractError(f"Non-retryable HTTP {code} from {url}") from exc
-                last_error = exc
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                with exc:
+                    if code == 422:
+                        failure = _snapshot_failure(exc)
+                        if failure is not None:
+                            raise failure from exc
+                    if code in NON_RETRYABLE_STATUS_CODES or code not in RETRYABLE_STATUS_CODES:
+                        raise ApiContractError(f"Non-retryable HTTP {code} from {url}") from exc
+                    last_error = exc
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 if attempt < self.max_retries:
                     delay = _compute_backoff(
                         attempt,
@@ -153,20 +166,9 @@ class OrdersApiClient:
                 raise ApiContractError("Empty orders page cannot advance the cursor")
 
             for order in page_orders:
-                if not isinstance(order, dict):
-                    raise ApiContractError("Expected an order object")
-                oid = order.get("order_id")
-                if not isinstance(oid, str) or not oid.strip():
-                    raise ApiContractError("Expected a non-empty order_id")
-                oid = oid.strip()
+                updated_at, oid = order_key(order)
                 if oid in seen_order_ids:
                     raise ApiContractError(f"Duplicate order_id {oid!r} returned across pages")
-                try:
-                    updated_at = parse_utc_timestamp(
-                        order.get("updated_at"), field_name="updated_at", entity_type="order", entity_id=oid
-                    )
-                except ValidationError as exc:
-                    raise InvalidOrderTimestamp(order, f"Invalid updated_at for order {oid!r}: {exc}") from exc
                 if not lower <= updated_at < upper:
                     raise ApiContractError(f"Order {oid!r} updated at {updated_at} outside [{lower}, {upper})")
                 key = (updated_at, oid)
