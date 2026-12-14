@@ -14,7 +14,8 @@ WITH params AS (
 )
 SELECT
     ps.sku,
-    MAX(ps.product_name) AS product_name,
+    CASE WHEN COUNT(DISTINCT ps.product_name) = 1 AND COUNT(ps.product_name) = COUNT(*)
+         THEN MIN(ps.product_name) ELSE 'Conflicting names' END AS product_name,
     SUM(ps.units_sold)::BIGINT AS units_sold,
     ROUND(SUM(ps.merchandise_sales_cents) / 100.0, 2) AS merchandise_sales_usd,
     ROUND(SUM(ps.known_refunds_cents) / 100.0, 2) AS known_refunds_usd,

@@ -17,14 +17,24 @@ pwsh -NoProfile -File ./scripts/demo.ps1
 1. Với fixture ba đơn, chạy [provision](../dashboard/provision.py) hai lần. Bộ sưu tập do script quản lý có một dashboard, ba tab và 14 thẻ. ID của dashboard, tab, câu hỏi và vị trí thẻ giữ nguyên. Các truy vấn đi qua thẻ đã lưu trên dashboard và ánh xạ tham số của Metabase.
 2. Bộ lọc `all`, `web`, `marketplace` cho doanh số ròng tương ứng 42, 22, 20 USD và 3, 2, 1 đơn cohort. Ngày sự kiện 02/10/2026 ghi nhận −6 USD. Nhóm thanh toán 30/09 có AOV sau hoàn 12 USD. Ngày 01/09 không có AOV.
 3. Dùng kết nối demo 10.000 đơn riêng, vẫn qua `hub_reader`. Sau khi từ chối lô lỗi, chạy provision hai lần trên bộ sưu tập hiện có. Kiểm tra ba báo cáo và các giá trị trên thẻ vận hành.
-4. Trở lại CSV hợp lệ, xác nhận lượt 5 rồi dừng và bật lại PostgreSQL, mock API, Metabase và database ứng dụng. Kiểm tra lại ID và số liệu từ thẻ đã lưu, bỏ qua cache. Không chạy lại provision sau khi khởi động.
+4. Trở lại CSV hợp lệ, xác nhận lượt 5 rồi dừng và bật lại PostgreSQL, mock API, Metabase và database ứng dụng. Kiểm tra lại ID và truy vấn cả 14 thẻ đã lưu, bỏ qua cache. Không chạy lại provision sau khi khởi động.
 
 ## Đọc tab Data Operations
 
-- **Latest attempt** cho biết lượt mới nhất. `Not run` nghĩa là chưa ghi nhận kết quả SQL. `Incomplete` báo bộ kết quả chưa đủ. `Failed` báo có phép kiểm thất bại. `14/14 passed` yêu cầu đủ 14 kết quả đạt với tên riêng biệt.
-- **Publication** đọc lượt thành công mà checkpoint trỏ tới. Cutoff là biên loại trừ của thời gian nguồn. Published là thời điểm pipeline ghi nhận hoàn tất ở cuối giao dịch công bố. Cả hai hiển thị theo giờ Việt Nam (UTC+7). Age tính từ lúc hoàn tất tới thời điểm thực thi truy vấn. Làm mới dashboard để cập nhật.
-- **Reconciliation** lấy lần `check --record` gần nhất khớp cả mã công bố lẫn cutoff. `Not recorded` nghĩa là chưa có bản ghi cho lượt này. Xem cả phạm vi và trạng thái snapshot trước khi kết luận. `?` là số dòng chưa xác định. Số hoàn chờ lúc sync có thể khác với tệp ở lần kiểm tra sau. Xem [quy tắc đối soát](RECONCILIATION.md).
-- **Staging minus marts** hiển thị chênh lệch tiền theo cent. Số đơn chỉ có ý nghĩa trên dòng Paid cohort. Dùng **Sync history** để tra mã lỗi và số phiên bản thực sự công bố.
+Khi nâng cấp, sao lưu database ứng dụng và tạo bản sao riêng cho dashboard tùy chỉnh. Dựng lại image rồi chạy `sync` trước khi chạy `python dashboard/provision.py`. Bước khởi tạo schema tạo hoặc làm mới view `ops.quality_checks_v1` từ [bộ tên kiểm định của Python](../commerce_hub/quality.py). Các lượt cũ giữ nguyên kết quả đã lưu. Dashboard chỉ đối chiếu bằng chứng có sẵn với bộ tên v1, không chạy lại SQL trên dữ liệu quá khứ.
+
+- **Latest attempt** cho biết lượt mới nhất. Fetched và Published lần lượt hiển thị số dòng đã lấy và số bản thực sự công bố, theo thứ tự đơn / hoàn.
+- **Publication** đọc lượt thành công mà checkpoint trỏ tới. Window start và Cutoff là biên đầu bao gồm và biên cuối loại trừ của cửa sổ lấy đơn. Mốc đầu của lần nạp đủ là Unix epoch. Giờ hiển thị theo `Asia/Ho_Chi_Minh`. Age tính từ lúc hoàn tất tới thời điểm thực thi truy vấn. Refunds waiting at sync đếm khoản hoàn chờ khi công bố.
+- **Reconciliation** lấy lần `check --record` gần nhất khớp cả mã công bố lẫn cutoff. `Not recorded` nghĩa là chưa có bản ghi cho lượt này. History cho biết trạng thái đối chiếu lịch sử. Waiting orders / refunds đếm dòng chờ trong tệp lúc kiểm tra, có thể khác số chờ khi đồng bộ. `?` là số chưa xác định. Xem [quy tắc đối soát](RECONCILIATION.md).
+- **Staging minus marts** hiển thị chênh lệch tiền theo cent. Số đơn chỉ có ý nghĩa trên dòng Paid cohort. **Sync history** hiển thị số lấy / số công bố cho từng nguồn cạnh cửa sổ, số bản raw mới và mã lỗi. Ví dụ `908 / 5` nghĩa là đọc 908 dòng hoàn, công bố 5 phiên bản.
+
+| SQL checks | Cách đọc bằng chứng của từng lượt |
+|---|---|
+| `14/14 passed` | Đủ đúng 14 tên v1, mỗi tên một lần, có mô tả và không có lỗi. |
+| `Failed` | Có ít nhất một kết quả thất bại. |
+| `Incomplete` | Thiếu, thừa, trùng tên, sai tên hoặc kết quả đạt thiếu mô tả hay có số lỗi khác 0. |
+| `No evidence` | Lượt thành công không có bản ghi kiểm định. |
+| `Not run` | Lượt chưa thành công và chưa có kết quả SQL, ví dụ dừng ở bước chuẩn hóa. |
 
 ## Diễn tập lô lỗi và phục hồi
 
@@ -56,4 +66,4 @@ Xác minh bản sửa với bên cung cấp dữ liệu. Trong demo, bỏ tham s
 
 ## Quay lại phiên bản trước
 
-Trước khi nâng cấp hệ thống đang dùng, sao lưu database ứng dụng Metabase và tạo bản sao riêng cho các thẻ tùy chỉnh. Mốc 10 dùng schema của mốc 9. Để quay lại, dừng đồng bộ, dựng lại image pipeline từ `46e1e8b` và chạy lại `python dashboard/provision.py` trong container pipeline với cùng database Metabase. Xác nhận các bộ lọc và tổng tiền trước khi tiếp tục đồng bộ. Giữ nguyên volume, lịch sử công bố và bảng đối soát.
+Tạm dừng đồng bộ, dựng lại image pipeline từ `1318076` (mốc 13), khôi phục định nghĩa mart từ bản này và chạy lại `python dashboard/provision.py` với cùng database Metabase. Nếu cần, khôi phục chiều rộng dashboard về chế độ cố định. Xác nhận các bộ lọc và tổng tiền trước khi tiếp tục đồng bộ. Giữ nguyên volume, lịch sử công bố, kết quả kiểm định và bảng đối soát.

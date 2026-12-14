@@ -43,6 +43,7 @@ order_total_cents      = SUM(line_merchandise_cents) + shipping_cents + tax_cent
 ## 5. Product Sales (`mart.product_sales`)
 
 - **Grain**: `(paid_date_vn, channel, currency, sku)`
+- The demo uses one product name per SKU across current order lines, dates and channels. A full source check compares SKU and name on each staging line and checks each product report row. The dashboard flags conflicting labels without splitting the sales total. A catalog with renames requires an explicit choice between sale-time and current labels before adoption.
 - `units_sold`: Gross units sold (MVP refunds carry amount only, not returned unit quantities).
 - `order_count`: Distinct `order_id` per SKU (not additive across SKUs because one order can contain multiple SKUs).
 

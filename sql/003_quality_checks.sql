@@ -166,8 +166,18 @@ WITH checks AS (
             AND
             COALESCE((SELECT SUM(known_refunds_cents) FROM mart.product_sales), 0) =
             COALESCE((SELECT SUM(known_refunds_cents) FROM mart.order_metrics), 0)
+            AND NOT EXISTS (
+                -- The demo catalog has exactly one label per SKU across all dates and channels.
+                SELECT sku FROM (
+                    SELECT sku, product_name FROM stg.order_items
+                    UNION ALL
+                    SELECT sku, product_name FROM mart.product_sales
+                ) labels
+                GROUP BY sku
+                HAVING COUNT(DISTINCT product_name) <> 1 OR COUNT(product_name) <> COUNT(*)
+            )
         ) THEN 0 ELSE 1 END::BIGINT,
-        'Mismatch between mart.product_sales and mart.order_metrics'
+        'Product totals differ from order metrics or SKU labels disagree'
 
     UNION ALL
 
@@ -179,6 +189,14 @@ WITH checks AS (
             COALESCE((
                 SELECT COUNT(*) - COUNT(DISTINCT (event_date_vn, channel, currency))
                 FROM mart.daily_sales
+            ), 0) +
+            COALESCE((
+                SELECT COUNT(*) - COUNT(DISTINCT (paid_date_vn, channel, currency))
+                FROM mart.daily_order_cohorts
+            ), 0) +
+            COALESCE((
+                SELECT COUNT(*) - COUNT(DISTINCT (paid_date_vn, channel, currency, sku))
+                FROM mart.product_sales
             ), 0)
         )::BIGINT,
         'Duplicate grain keys detected in mart views'

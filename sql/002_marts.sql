@@ -124,7 +124,7 @@ SELECT
     o.channel,
     o.currency,
     oi.sku,
-    MAX(oi.product_name) AS product_name,
+    CASE WHEN COUNT(DISTINCT oi.product_name) = 1 THEN MIN(oi.product_name) END AS product_name,
     SUM(oi.quantity)::BIGINT AS units_sold,
     COUNT(DISTINCT oi.order_id)::BIGINT AS order_count,
     SUM(oi.quantity * oi.unit_price_cents - oi.discount_cents)::BIGINT AS merchandise_sales_cents,

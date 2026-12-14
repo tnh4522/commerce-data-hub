@@ -173,6 +173,15 @@ class CoreContractTests(unittest.TestCase):
         # Two refunds on one order still counts as 1 refunded order
         self.assertEqual(metrics["totals"]["refunded_orders"], 1)
 
+    def test_current_sku_labels_agree_across_channels(self) -> None:
+        orders = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))
+        first = normalize_order(orders[0])
+        orders[2]["items"][0]["sku"] = first.items[0].sku
+        with self.assertRaisesRegex(ValidationError, "product_name.*SKU-001"):
+            select_latest_orders([first, normalize_order(orders[2])])
+        orders[2]["items"][0]["product_name"] = first.items[0].product_name
+        self.assertEqual(len(select_latest_orders([first, normalize_order(orders[2])])), 2)
+
     def test_version_conflict_detected(self) -> None:
         raw = json.loads((SCENARIOS_DIR / "version_conflict_orders.json").read_text(encoding="utf-8"))
         orders = [normalize_order(o) for o in raw]

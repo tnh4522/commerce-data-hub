@@ -220,7 +220,7 @@ docker compose run --rm --build pipeline python -m unittest discover -s tests -v
 
 ## Thiết lập Dashboard trên Metabase
 
-Compose ghim Metabase `v0.65.9.4`. Các thẻ vận hành cần [migration 005](sql/005_reconciliation.sql). Sau khi chạy `sync` thành công bằng image mới và `check --record`, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
+Compose ghim Metabase `v0.65.9.4`. Các thẻ vận hành cần [migration 005](sql/005_reconciliation.sql) và view `ops.quality_checks_v1` do `sync` tạo từ [14 tên kiểm định](commerce_hub/quality.py). Sau khi chạy `sync` thành công bằng image mới và `check --record`, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
 
 ```bash
 docker compose run --rm --no-deps --build pipeline python dashboard/provision.py
@@ -234,7 +234,7 @@ Với volume PostgreSQL đã tồn tại, dùng mật khẩu hiện tại của 
 |---|---|
 | Sales Overview | Chọn khoảng **Event date** theo ngày thanh toán hoặc phát sinh hoàn tiền tại Việt Nam. Các thẻ hiển thị số đơn đã thanh toán, tiền hàng, hoàn tiền và doanh số ròng. Hai biểu đồ so sánh doanh số theo ngày và theo kênh. |
 | Orders & Products | **Paid date** chọn nhóm đơn theo ngày thanh toán gốc. AOV sau hoàn gồm mọi khoản hoàn thành công đã biết. Số lượng theo SKU là số bán ra. |
-| Data Operations | **Latest attempt** hiển thị lượt mới nhất. **Publication** hiển thị lượt công bố, mốc chốt, thời gian công bố theo UTC+7 và tuổi dữ liệu tính từ lần thành công. **Reconciliation** là lần đối soát đã ghi gần nhất của đúng lượt và mốc chốt đó. Dấu `?` biểu thị số dòng chờ chưa biết. |
+| Data Operations | **Sync history** hiển thị hai biên cửa sổ và số dòng lấy / công bố cho từng nguồn. **Publication** hiển thị lượt thành công và số hoàn chờ lúc đồng bộ. **Reconciliation** hiển thị lịch sử và số dòng chờ khi đối soát đúng lượt và mốc chốt đó. Dấu `?` biểu thị số chưa biết. |
 
 Hai trang kinh doanh dùng chung bộ lọc **Channel** gồm `all`, `web`, `marketplace`. Bộ lọc ngày riêng của từng trang mặc định từ 01/09 đến 30/11/2026. Với [fixture ba đơn](docs/KPI_DEFINITIONS.md), doanh số ròng lần lượt là 42, 22 và 20 USD. Chọn cả hai đầu khoảng ngày sự kiện là 02/10 để thấy −6 USD. Đặt lại kênh `all`, chọn ngày thanh toán 30/09 để thấy AOV sau hoàn 12 USD. Khoảng ngày trống cho 0 đơn và AOV trống. Sau một lượt hoàn vượt mức, **Latest attempt** hiển thị `failed` và **Publication** vẫn trỏ tới lượt thành công trước đó.
 

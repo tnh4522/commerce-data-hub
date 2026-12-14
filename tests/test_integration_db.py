@@ -25,11 +25,12 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 from commerce_hub.__main__ import main
-from commerce_hub.core import canonical_payload_hash, read_refunds_csv
+from commerce_hub.core import VN_TZ, canonical_payload_hash, read_refunds_csv
 from commerce_hub.generate import build_manifest, generate_dataset
 from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.mock_api import create_server
 from commerce_hub.pipeline import PipelineFailureError, init_schema, run_check, run_sync
+from commerce_hub.quality import QUALITY_CHECKS_V1
 from dashboard.provision import cards
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -139,6 +140,13 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(latest[2][3])
             self.assertEqual(latest[3][1], "1")
             self.assertEqual(latest[4][5], "? / ?")
+            self.assertEqual((latest[4][1], latest[5][1]), ("0 / 0", "0 / 1"))
+            start_vn = published.window_lower.astimezone(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            self.assertEqual((latest[5][3], latest[5][5]), (start_vn, "Unknown"))
+            failed, initial = all_channels["Sync history"]
+            self.assertEqual(failed[4:6], ("0 / 0", "1 / 0"))
+            self.assertEqual(initial[4:6], ("3 / 3", "1 / 1"))
+            self.assertEqual(initial[7:9], (start_vn, "2026-10-05 07:00:00"))
             differences = all_channels["Staging minus marts (orders and USD cents)"]
             self.assertEqual(len(differences), 3)
             for _, orders, merchandise, refunds, net in differences:
@@ -182,6 +190,9 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 self.assertIsNone(row["check_id"])
                 self.assertIsNone(row["pending_orders"])
                 conn.commit()
+                # One additional row arrives after sync. The audit must not rewrite the sync count.
+                with path.open("a", encoding="utf-8") as out:
+                    out.write("WAIT2,ORD000001,ITM0000001,USD,succeeded,100,2026-10-02T05:00:00Z,2026-10-05T01:00:00Z\n")
                 verified = run_check(self.db_url, data_dir=self.tmp_dir, record=True)
                 self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
                 row = conn.execute(sql).fetchone()
@@ -189,7 +200,11 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 self.assertEqual(row["check_id"], verified["check_id"])
                 self.assertEqual(row["checked_at"], datetime.fromisoformat(verified["checked_at"]))
                 self.assertEqual((row["checkpoint_status"], row["snapshot_status"]), ("PASS", "PENDING"))
-                self.assertEqual((row["pending_orders"], row["pending_refunds"]), ("0", "1"))
+                self.assertEqual((row["pending_at_sync"], row["pending_orders"], row["pending_refunds"]), (1, "0", "2"))
+                self.assertEqual(row["history_status"], "PASS")
+                panel_sql = next(query for _, title, query, *_ in cards() if title == "Latest sync and current publication")
+                waiting = conn.execute(panel_sql).fetchall()[4]
+                self.assertEqual((waiting["Current data"], waiting["Last check"]), ("1", "0 / 2"))
                 conn.execute("DELETE FROM ops.quality_results WHERE run_id = %s AND check_name = 'orders_have_items'",
                              (second.run_id,))
                 self.assertEqual(conn.execute(sql).fetchone()["published_checks"], "Incomplete")
@@ -314,6 +329,93 @@ class DatabaseIntegrationTests(unittest.TestCase):
             "mart.daily_sales: ('2026-10-01', 'web', 'USD') refunds_cents expected=0 db=600",
             check["reconciliation_errors"],
         )
+
+    def test_zero_value_duplicates_fail_sql_check_and_publication(self) -> None:
+        # Preserve all measures and isolate each grain. sync recreates the views
+        # at startup, so install the faulty definition through its SQL directory.
+        sql_dir = self.tmp_dir / "sql"
+        shutil.copytree(ROOT_DIR / "sql", sql_dir)
+        marts = sql_dir / "002_marts.sql"
+        original = marts.read_text(encoding="utf-8")
+        duplicates = {
+            "daily_order_cohorts": "0, 0, 0, 0, 0, 0, 0, 0",
+            "product_sales": "sku, product_name, 0, 0, 0, 0, 0",
+        }
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            for view, fields in duplicates.items():
+                with self.subTest(view=view):
+                    marts.write_text(original + f"""
+                        ALTER VIEW mart.{view} RENAME TO clean_{view};
+                        CREATE VIEW mart.{view} AS
+                        SELECT * FROM mart.clean_{view} UNION ALL
+                        SELECT paid_date_vn, channel, currency, {fields} FROM mart.clean_{view};
+                    """, encoding="utf-8")
+                    self._assert_failed_sync(api, "QUALITY_CHECK_FAILED", sql_dir=sql_dir)
+                    code, output = self._check_cli("--sql-only", "--json")
+                    report = json.loads(output)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+                    failed, = report["failed_checks"]
+                    self.assertEqual((failed["check_name"], failed["failed_count"]), ("no_duplicate_keys", 3))
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertTrue(run_check(self.db_url)["passed"])
+
+    def test_operations_validates_saved_check_evidence_for_each_run(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        sql = (DASHBOARD_DIR / "05_data_operations_runs.sql").read_text(encoding="utf-8")
+        cases = [
+            ("DELETE FROM ops.quality_results", "No evidence"),
+            ("DELETE FROM ops.quality_results WHERE check_name='orders_have_items'", "Incomplete"),
+            ("UPDATE ops.quality_results SET check_name='unknown' WHERE check_name='orders_have_items'", "Incomplete"),
+            ("UPDATE ops.quality_results SET check_name='no_duplicate_keys' WHERE check_name='orders_have_items'",
+             "Incomplete"),
+            ("""INSERT INTO ops.quality_results (run_id, check_name, passed, failed_count, details)
+                SELECT run_id, check_name, passed, failed_count, details FROM ops.quality_results LIMIT 1""",
+             "Incomplete"),
+            ("UPDATE ops.quality_results SET passed=false, failed_count=1 WHERE check_name='orders_have_items'",
+             "Failed"),
+            ("UPDATE ops.quality_results SET failed_count=1 WHERE check_name='orders_have_items'", "Incomplete"),
+            ("UPDATE ops.quality_results SET details=NULL WHERE check_name='orders_have_items'", "Incomplete"),
+        ]
+        with psycopg.connect(self.db_url, row_factory=dict_row) as conn:
+            self.assertEqual(conn.execute(sql).fetchone()["published_checks"], "14/14 passed")
+            for statement, expected in cases:
+                with self.subTest(statement=statement), conn.transaction(force_rollback=True):
+                    conn.execute(statement)
+                    row = conn.execute(sql).fetchone()
+                    self.assertEqual((row["check_result"], row["published_checks"]), (expected, expected))
+            names = conn.execute("SELECT check_name FROM ops.quality_checks_v1").fetchall()
+            self.assertCountEqual([row["check_name"] for row in names], QUALITY_CHECKS_V1)
+
+    def test_product_labels_must_match_source_staging_and_report(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("UPDATE stg.order_items SET product_name='WRONG' WHERE item_id='ITM0000001'")
+        report = run_check(self.db_url, data_dir=self.tmp_dir)
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["snapshot_status"], "DRIFT")
+        self.assertEqual(report["coverage"]["stg.order_items"], "FAIL")
+        self.assertEqual(report["coverage"]["mart.product_sales"], "FAIL")
+        errors = "\n".join(report["reconciliation_errors"])
+        for value in ("ITM0000001", "SKU-001", "product_name", "WRONG"):
+            self.assertIn(value, errors)
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("""
+                UPDATE stg.order_items SET product_name='Wireless Mechanical Keyboard' WHERE item_id='ITM0000001';
+                ALTER VIEW mart.product_sales RENAME TO original_products;
+                CREATE VIEW mart.product_sales AS
+                SELECT paid_date_vn, channel, currency, sku, 'WRONG'::text AS product_name, units_sold,
+                       order_count, merchandise_sales_cents, known_refunds_cents, cohort_net_sales_cents
+                FROM mart.original_products
+            """)
+        report = run_check(self.db_url, data_dir=self.tmp_dir)
+        self.assertEqual(report["coverage"]["stg.order_items"], "PASS")
+        self.assertEqual(report["coverage"]["mart.product_sales"], "FAIL")
+        self.assertEqual([c["check_name"] for c in report["failed_checks"]], ["mart_product_sales_reconciles"])
 
     def test_cohort_display_rounding_and_duplicate_keys(self) -> None:
         path = self.tmp_dir / "orders.json"

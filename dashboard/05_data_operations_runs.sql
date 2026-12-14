@@ -6,9 +6,12 @@ WITH qc_agg AS (
         COUNT(*) FILTER (WHERE qr.passed) AS checks_passed,
         COUNT(*) FILTER (WHERE NOT qr.passed) AS checks_failed,
         CASE
-            WHEN NOT bool_and(qr.passed) THEN 'Failed'
-            WHEN COUNT(*) = 14 AND COUNT(DISTINCT qr.check_name) = 14 THEN '14/14 passed'
-            ELSE 'Incomplete'
+            WHEN bool_or(NOT qr.passed) THEN 'Failed'
+            WHEN array_agg(qr.check_name ORDER BY qr.check_name) <>
+                 ARRAY(SELECT check_name FROM ops.quality_checks_v1 ORDER BY check_name)
+              OR bool_or(qr.failed_count <> 0 OR COALESCE(qr.details, '') !~ '[^[:space:]]')
+                THEN 'Incomplete'
+            ELSE COUNT(*) || '/' || COUNT(*) || ' passed'
         END AS check_result
     FROM ops.quality_results qr
     GROUP BY qr.run_id
@@ -28,13 +31,15 @@ SELECT
     COALESCE(qa.quarantine_count, 0) AS quarantine_count,
     qc.checks_passed,
     qc.checks_failed,
-    COALESCE(qc.check_result, 'Not run') AS check_result,
+    COALESCE(qc.check_result, CASE WHEN pr.status = 'success' THEN 'No evidence' ELSE 'Not run' END) AS check_result,
+    published.window_lower AS published_lower,
     cp.last_successful_upper AS published_upper,
     FLOOR(EXTRACT(EPOCH FROM (statement_timestamp() - published.finished_at)))::bigint AS age_seconds,
-    publication_qc.check_result AS published_checks,
+    COALESCE(publication_qc.check_result, 'No evidence') AS published_checks,
     published.refunds_pending AS pending_at_sync,
     audit.check_id, audit.checked_at, audit.scope, audit.passed AS audit_passed,
     audit.checkpoint_status, audit.snapshot_status,
+    audit.coverage ->> 'history' AS history_status,
     audit.source_counts #>> '{orders,pending}' AS pending_orders,
     audit.source_counts #>> '{refunds,pending}' AS pending_refunds,
     pr.orders_published, pr.refunds_published, pr.refunds_pending,

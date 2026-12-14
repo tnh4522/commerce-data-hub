@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -30,7 +31,7 @@ from commerce_hub.core import (
 from commerce_hub.history import check_history, record_publication
 from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.orders_contract import InvalidOrderTimestamp, SnapshotError
-from commerce_hub.quality import QualityContractError, read_quality_checks
+from commerce_hub.quality import QUALITY_CHECKS_V1, QualityContractError, read_quality_checks
 from commerce_hub.reconciliation import reconcile
 
 ADVISORY_LOCK_ID = 724001
@@ -75,6 +76,12 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
         cur.execute(schema_sql)
         cur.execute(history_sql)
         cur.execute(reconciliation_sql)
+        # Expose the same versioned contract to standalone SQL and Metabase.
+        # Never infer the expected names from potentially incomplete run results.
+        cur.execute(
+            sql.SQL("CREATE OR REPLACE VIEW ops.quality_checks_v1 AS SELECT unnest({}::text[]) AS check_name")
+            .format(sql.Literal(sorted(QUALITY_CHECKS_V1)))
+        )
         cur.execute(marts_sql)
     conn.commit()
 

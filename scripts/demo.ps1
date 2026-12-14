@@ -83,7 +83,7 @@ try {
             Copy-Item -Destination $dest.FullName
     }
     New-Item -ItemType Directory -Path "$demo/scripts", "$demo/data" | Out-Null
-    Copy-Item -LiteralPath "$root/scripts/benchmark.compose.yml" -Destination "$demo/scripts"
+    Copy-Item -LiteralPath "$root/scripts/benchmark.compose.yml", "$root/scripts/benchmark.py" -Destination "$demo/scripts"
     Copy-Item -LiteralPath "$root/.env.example" -Destination "$demo/.env"
     # Shell variables otherwise override --env-file, including DATABASE_URL.
     foreach ($line in (Get-Content -LiteralPath "$demo/.env")) {
