@@ -18,6 +18,7 @@ VALID_CHANNELS = frozenset({"web", "marketplace"})
 VALID_ORDER_STATUSES = frozenset({"paid", "pending", "cancelled"})
 VALID_REFUND_STATUSES = frozenset({"succeeded", "pending", "failed"})
 VALID_CURRENCIES = frozenset({"USD"})
+WRITE_DIR = ".commerce-hub-write"
 REFUND_CSV_FIELDS = [
     "refund_id",
     "order_id",
@@ -349,6 +350,10 @@ def normalize_order(raw: dict[str, Any]) -> NormalizedOrder:
 
 
 def read_refunds_csv(csv_path: Path) -> list[dict[str, Any]]:
+    # A writer may have swapped the CSV but not yet published its manifest.
+    marker = csv_path.parent / WRITE_DIR
+    if marker.exists():
+        raise ValueError(f"Dataset write in progress or interrupted: {marker}")
     with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh, strict=True)
         if sorted(reader.fieldnames or []) != sorted(REFUND_CSV_FIELDS):

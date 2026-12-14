@@ -88,10 +88,10 @@ class DatabaseIntegrationTests(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
-    def _check_cli(self, *flags: str) -> tuple[int, str]:
+    def _check_cli(self, *flags: str, data_dir: Path | None = None) -> tuple[int, str]:
         output = io.StringIO()
         with redirect_stdout(output):
-            code = main(["check", "--database-url", self.db_url, "--data-dir", str(self.tmp_dir), *flags])
+            code = main(["check", "--database-url", self.db_url, "--data-dir", str(data_dir or self.tmp_dir), *flags])
         return code, output.getvalue()
 
     def test_dashboard_reader_filters_and_last_publication(self) -> None:
@@ -159,10 +159,11 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertEqual(empty["Products by original paid date (USD)"], [])
 
     def test_acceptance_requires_complete_10000_order_snapshot(self) -> None:
-        manifest = generate_dataset(self.tmp_dir, num_orders=10_000, seed=20261213)
-        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+        snapshot = self.tmp_dir / "generated"
+        manifest = generate_dataset(snapshot, num_orders=10_000, seed=20261213)
+        with _ApiServerContext(snapshot / "orders.json") as api:
             result = run_sync(
-                self.db_url, api.base_url, self.tmp_dir,
+                self.db_url, api.base_url, snapshot,
                 upper_override=datetime(2026, 12, 1, tzinfo=timezone.utc),
             )
         self.assertEqual(result.orders_published, 10_000)
@@ -171,7 +172,7 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 "SELECT DISTINCT tablename FROM pg_stats WHERE schemaname = 'stg' AND attname = 'order_id'"
             ).fetchall()
             self.assertEqual({name for (name,) in analyzed}, {"orders", "order_items", "refunds"})
-        code, output = self._check_cli("--acceptance")
+        code, output = self._check_cli("--acceptance", data_dir=snapshot)
         self.assertEqual(code, 0, output[:3000])
         self.assertIn(f"Published run_id={result.run_id}", output)
         self.assertNotIn("[SKIP]", output)
@@ -184,10 +185,10 @@ class DatabaseIntegrationTests(unittest.TestCase):
         # Each missing file must fail acceptance even if the other two are valid.
         for name in ("manifest.json", "orders.json", "refunds.csv"):
             with self.subTest(missing=name):
-                path = self.tmp_dir / name
+                path = snapshot / name
                 saved = path.rename(self.tmp_dir / "saved")
                 try:
-                    code, output = self._check_cli("--acceptance")
+                    code, output = self._check_cli("--acceptance", data_dir=snapshot)
                     self.assertEqual(code, 1)
                     self.assertIn(f"{name}: Required file missing", output)
                 finally:
@@ -196,13 +197,13 @@ class DatabaseIntegrationTests(unittest.TestCase):
         del manifest["paid_order_count"]
         manifest["refund_row_count"] += 1
         manifest["net_sales_cents"] = None
-        (self.tmp_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        code, output = self._check_cli("--acceptance")
+        (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, output = self._check_cli("--acceptance", data_dir=snapshot)
         self.assertEqual(code, 1)
         for field in ("paid_order_count", "refund_row_count", "net_sales_cents"):
             self.assertIn(f"manifest.json: {field}", output)
 
-        code, output = self._check_cli("--sql-only")
+        code, output = self._check_cli("--sql-only", data_dir=snapshot)
         self.assertEqual(code, 0, output)
         self.assertIn("[PASS] SQL", output)
         self.assertIn("[SKIP] manifest.json", output)

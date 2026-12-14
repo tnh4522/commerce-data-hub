@@ -4,17 +4,51 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import random
+import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from commerce_hub.core import (
     REFUND_CSV_FIELDS,
+    WRITE_DIR,
     compute_reference_metrics,
     normalize_order,
     normalize_refund,
+    parse_utc_timestamp,
+    read_refunds_csv,
 )
+
+DATA_FILES = ("orders.json", "refunds.csv", "manifest.json")
+
+
+class RecoveryRequired(OSError):
+    """An interrupted publication needs its backups kept for recovery."""
+
+
+@contextmanager
+def _workspace(directory: Path) -> Iterator[Path]:
+    # Exclusive directory creation serializes cooperating writers. Staging on
+    # the same filesystem also lets us publish without cross-device copies.
+    work = directory / WRITE_DIR
+    try:
+        work.mkdir()
+    except FileExistsError as exc:
+        raise RecoveryRequired(f"Write in progress or interrupted. Inspect {work} before retrying.") from exc
+    try:
+        yield work
+    except RecoveryRequired:
+        raise
+    except BaseException:
+        shutil.rmtree(work)
+        raise
+    else:
+        shutil.rmtree(work)
+
 
 CATALOG: list[tuple[str, str, int]] = [
     ("SKU-001", "Wireless Mechanical Keyboard", 8900),
@@ -51,8 +85,34 @@ def generate_dataset(
     seed: int = 20261213,
     start_date: datetime | None = None,
 ) -> dict[str, Any]:
-    """Generate synthetic orders.json, refunds.csv, and manifest.json."""
+    """Publish a verified dataset without replacing any existing file."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    with _workspace(output_dir) as work:
+        existing = [name for name in DATA_FILES if os.path.lexists(output_dir / name)]
+        if existing:
+            raise FileExistsError(
+                f"Refusing to overwrite {', '.join(existing)} in {output_dir}. "
+                "Use an empty directory: python -m commerce_hub generate --data-dir data-new"
+            )
+        orders, refunds = _generate_rows(num_orders, seed, start_date)
+        (work / "orders.json").write_text(json.dumps(orders, indent=2), encoding="utf-8")
+        manifest = _stage_refunds(work, work / "orders.json", orders, refunds)
+        published = []
+        try:
+            for name in DATA_FILES:
+                # Unlike replace(), link() fails even if a file appears after preflight.
+                os.link(work / name, output_dir / name)
+                published.append(name)
+        except BaseException:
+            for name in reversed(published):
+                target = output_dir / name
+                if target.exists() and target.samefile(work / name):
+                    target.unlink()
+            raise
+        return manifest
+
+
+def _generate_rows(num_orders: int, seed: int, start_date: datetime | None) -> tuple[list[dict], list[dict]]:
     rng = random.Random(seed)
 
     base_start = start_date or datetime(2026, 9, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -167,16 +227,7 @@ def generate_dataset(
                 )
                 refund_seq += 1
 
-    orders_path = output_dir / "orders.json"
-    refunds_path = output_dir / "refunds.csv"
-    manifest_path = output_dir / "manifest.json"
-
-    orders_path.write_text(json.dumps(orders, indent=2), encoding="utf-8")
-    _write_refunds_csv(refunds_path, refunds)
-
-    manifest = build_manifest(orders, refunds)
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return manifest
+    return orders, refunds
 
 
 def _write_refunds_csv(path: Path, refunds: list[dict[str, Any]]) -> None:
@@ -208,6 +259,31 @@ def build_manifest(orders: list[dict[str, Any]], refunds: list[dict[str, Any]]) 
     }
 
 
+def _read_verified(orders_path: Path, directory: Path) -> tuple[list[dict], list[dict]]:
+    orders = json.loads(orders_path.read_text(encoding="utf-8"))
+    if not isinstance(orders, list) or not all(isinstance(order, dict) for order in orders):
+        raise ValueError("Invalid orders.json")
+    refunds = read_refunds_csv(directory / "refunds.csv")
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid manifest.json")
+    parse_utc_timestamp(
+        manifest.get("generated_at"), field_name="generated_at", entity_type="manifest", entity_id="manifest.json"
+    )
+    for name, value in build_manifest(orders, refunds).items():
+        if name != "generated_at" and (type(manifest.get(name)) is not int or manifest[name] != value):
+            raise ValueError(f"manifest.json does not match the dataset: {name}")
+    return orders, refunds
+
+
+def _stage_refunds(work: Path, orders_path: Path, orders: list[dict], refunds: list[dict]) -> dict:
+    _write_refunds_csv(work / "refunds.csv", refunds)
+    manifest = build_manifest(orders, refunds)
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _read_verified(orders_path, work)
+    return manifest
+
+
 def append_late_refunds(
     data_dir: Path,
     *,
@@ -215,13 +291,38 @@ def append_late_refunds(
     seed: int = 9999,
 ) -> list[dict[str, Any]]:
     """Append late-arriving succeeded refunds to refunds.csv and update manifest.json."""
-    orders_path = data_dir / "orders.json"
-    refunds_path = data_dir / "refunds.csv"
-    manifest_path = data_dir / "manifest.json"
+    with _workspace(data_dir) as work:
+        for name in DATA_FILES:
+            path = data_dir / name
+            if not path.exists():
+                raise FileNotFoundError(f"Missing dataset file: {path}")
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Expected a regular dataset file: {path}")
+        orders_path = data_dir / "orders.json"
+        previous = work / "previous"
+        previous.mkdir()
+        for name in ("refunds.csv", "manifest.json"):
+            shutil.copy2(data_dir / name, previous / name)
+        orders, refunds = _read_verified(orders_path, previous)
+        added = _append_rows(orders, refunds, count, seed)
+        if not added:
+            return []
+        _stage_refunds(work, orders_path, orders, refunds)
 
-    orders = json.loads(orders_path.read_text(encoding="utf-8"))
-    with refunds_path.open("r", newline="", encoding="utf-8") as fh:
-        refunds = list(csv.DictReader(fh))
+        # Each replacement is atomic, but the pair is not. Publish manifest last.
+        os.replace(work / "refunds.csv", data_dir / "refunds.csv")
+        try:
+            os.replace(work / "manifest.json", data_dir / "manifest.json")
+        except BaseException:
+            try:
+                os.replace(previous / "refunds.csv", data_dir / "refunds.csv")
+            except OSError as exc:
+                raise RecoveryRequired(f"Rollback failed. Restore both files from {previous}") from exc
+            raise
+        return added
+
+
+def _append_rows(orders: list[dict], refunds: list[dict], count: int, seed: int) -> list[dict]:
 
     refunded_by_item: dict[str, int] = {}
     max_ref_num = 0
@@ -266,7 +367,4 @@ def append_late_refunds(
                 refunded_by_item[item["item_id"]] = refunded_by_item.get(item["item_id"], 0) + amount
                 break
 
-    _write_refunds_csv(refunds_path, refunds)
-    manifest = build_manifest(orders, refunds)
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return added
