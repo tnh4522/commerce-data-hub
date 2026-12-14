@@ -21,6 +21,14 @@ class ApiContractError(RuntimeError):
     """Raised on non-retryable HTTP 4xx contract/auth errors or invalid pagination."""
 
 
+class InvalidOrderTimestamp(ApiContractError):
+    """Keep the rejected order for raw diagnostics without accepting its page."""
+
+    def __init__(self, order: dict[str, Any], reason: str):
+        super().__init__(reason)
+        self.order = order
+
+
 class ApiRetryExhaustedError(RuntimeError):
     """Raised when finite retries are exhausted on transient errors."""
 
@@ -158,7 +166,7 @@ class OrdersApiClient:
                         order.get("updated_at"), field_name="updated_at", entity_type="order", entity_id=oid
                     )
                 except ValidationError as exc:
-                    raise ApiContractError(f"Invalid updated_at for order {oid!r}: {exc}") from exc
+                    raise InvalidOrderTimestamp(order, f"Invalid updated_at for order {oid!r}: {exc}") from exc
                 if not lower <= updated_at < upper:
                     raise ApiContractError(f"Order {oid!r} updated at {updated_at} outside [{lower}, {upper})")
                 key = (updated_at, oid)

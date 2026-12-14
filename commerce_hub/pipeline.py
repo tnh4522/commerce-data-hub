@@ -27,7 +27,8 @@ from commerce_hub.core import (
     select_latest_refunds,
     validate_refunds_against_orders,
 )
-from commerce_hub.http_client import OrdersApiClient
+from commerce_hub.history import check_history, record_publication
+from commerce_hub.http_client import InvalidOrderTimestamp, OrdersApiClient
 from commerce_hub.quality import QualityContractError, read_quality_checks
 from commerce_hub.reconciliation import reconcile
 
@@ -66,8 +67,10 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
     """Apply schema and mart views idempotently."""
     schema_sql = (sql_dir / "001_schema.sql").read_text(encoding="utf-8")
     marts_sql = (sql_dir / "002_marts.sql").read_text(encoding="utf-8")
+    history_sql = (sql_dir / "004_accepted_history.sql").read_text(encoding="utf-8")
     with conn.cursor() as cur:
         cur.execute(schema_sql)
+        cur.execute(history_sql)
         cur.execute(marts_sql)
     conn.commit()
 
@@ -205,30 +208,40 @@ def _store_raw_versions(
     source_type: str,
     records: list[dict[str, Any]],
     run_id: int,
-    upper: datetime,
 ) -> int:
     inserted = 0
     with conn.cursor() as cur:
         for payload in records:
-            source_id = str(payload.get(f"{source_type}_id") or "<missing>")
+            source_id = str(payload.get(f"{source_type}_id") or "").strip() or "<missing>"
+            digest = canonical_payload_hash(payload)
             try:
                 updated_at = parse_utc_timestamp(
                     payload.get("updated_at"), field_name="updated_at", entity_type=source_type, entity_id=source_id
                 )
             except ValidationError:
-                # Preserve malformed records for diagnostics before normalization rejects them.
-                updated_at = upper
+                updated_at = None
             cur.execute(
                 """
                 INSERT INTO raw.records (
                     source_type, source_id, source_updated_at, payload_hash, payload, first_seen_run_id
                 )
                 VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (source_type, source_id, source_updated_at, payload_hash) DO NOTHING
+                ON CONFLICT DO NOTHING
                 """,
-                (source_type, source_id, updated_at, canonical_payload_hash(payload), Jsonb(payload), run_id),
+                (source_type, source_id, updated_at, digest, Jsonb(payload), run_id),
             )
             inserted += cur.rowcount
+            if updated_at is None:
+                cur.execute(
+                    """
+                    INSERT INTO raw.invalid_observations (run_id, record_id)
+                    SELECT %s, id FROM raw.records
+                    WHERE source_type = %s AND source_id = %s AND payload_hash = %s
+                      AND source_updated_at IS NULL
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (run_id, source_type, source_id, digest),
+                )
     return inserted
 
 
@@ -301,12 +314,23 @@ def run_sync(
                 )
             stage = "extract"
             client = OrdersApiClient(api_base_url)
-            raw_orders = client.fetch_orders(lower=lower, upper=upper)
+            try:
+                raw_orders = client.fetch_orders(lower=lower, upper=upper)
+            except InvalidOrderTimestamp as exc:
+                # An incomplete page cannot be published. Persist only the offending row.
+                stage = "raw"
+                inserted = _store_raw_versions(conn, "order", [exc.order], run_id)
+                conn.execute(
+                    "UPDATE ops.pipeline_runs SET new_raw_versions = %s WHERE run_id = %s", (inserted, run_id)
+                )
+                conn.commit()
+                stage = "extract"
+                raise
             raw_refunds = read_refunds_csv(csv_path)
 
             stage = "raw"
-            new_raw_versions = _store_raw_versions(conn, "order", raw_orders, run_id, upper)
-            new_raw_versions += _store_raw_versions(conn, "refund", raw_refunds, run_id, upper)
+            new_raw_versions = _store_raw_versions(conn, "order", raw_orders, run_id)
+            new_raw_versions += _store_raw_versions(conn, "refund", raw_refunds, run_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -323,9 +347,10 @@ def run_sync(
             stage = "normalize"
             norm_orders = [normalize_order(o) for o in raw_orders]
             norm_refunds = [normalize_refund(r) for r in raw_refunds]
+            eligible_refunds = [r for r in norm_refunds if r.updated_at < upper]
+            check_history(conn, norm_orders, eligible_refunds)
             existing_orders, existing_refunds = _load_existing_staging_state(conn)
             merged_orders = select_latest_orders([*existing_orders.values(), *norm_orders])
-            eligible_refunds = [r for r in norm_refunds if r.updated_at < upper]
             merged_refunds = select_latest_refunds([*existing_refunds.values(), *eligible_refunds])
             validate_refunds_against_orders(merged_orders, merged_refunds)
 
@@ -452,6 +477,10 @@ def run_sync(
                         ),
                     )
 
+                record_publication(
+                    cur, run_id, orders=bool(orders_to_publish), refunds=bool(refunds_to_publish)
+                )
+
                 # Autoanalyze cannot see the initial load before commit. Give the
                 # mart joins current statistics for this transaction's checks.
                 if mode == "full" and orders_to_publish:
@@ -502,6 +531,8 @@ def run_sync(
                 error_code = "VERSION_CONFLICT" if isinstance(exc, VersionConflictError) else "VALIDATION_ERROR"
                 source_type = exc.entity_type or source_type
                 source_id = exc.entity_id or source_id
+            elif isinstance(exc, InvalidOrderTimestamp):
+                source_type, source_id = "order", exc.order["order_id"].strip()
             elif isinstance(exc, QualityContractError):
                 source_id = "quality_checks"
                 error_code = "QUALITY_CONTRACT_ERROR"

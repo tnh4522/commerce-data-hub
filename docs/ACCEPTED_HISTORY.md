@@ -1,0 +1,85 @@
+# Lịch sử công bố và nâng cấp database
+
+Lần `sync` đầu tiên sau khi cập nhật sẽ chạy [migration 004](../sql/004_accepted_history.sql) trên cả database mới và volume cũ. Hãy dừng các tiến trình ghi và thử phục hồi bản sao lưu trước khi nâng cấp volume đang dùng. Pipeline giữ khóa ghi khi chạy migration trong giao dịch khởi tạo schema và ghi phiên bản 4 vào `raw.schema_migrations`. Giao dịch này hoàn tất trước khi đọc nguồn. Một lượt lấy dữ liệu thất bại sau đó vẫn giữ schema mới.
+
+## Khi một phiên bản đến lại
+
+- [Pipeline](../commerce_hub/pipeline.py) lưu dữ liệu nhận được vào `raw.records` trước khi kiểm định nghiệp vụ. Cột `first_seen_run_id` luôn trỏ tới lần thấy đầu, kể cả khi lần đó lỗi hoặc khoản hoàn chưa đến hạn.
+- [Bộ kiểm tra lịch sử](../commerce_hub/history.py) so sánh mọi đơn trong cửa sổ API và mọi khoản hoàn có `updated_at < upper` với `raw.accepted_versions` trước khi chọn bản mới nhất. Cùng loại nguồn, ID chuẩn và thời điểm UTC mà khác hash sẽ gây `VERSION_CONFLICT`, kể cả khi staging đã có bản mới hơn. Gửi lại nguyên bản cũ giữ nguyên dữ liệu hiện hành.
+- `raw.item_owners` giữ mã đơn đầu tiên đã biết của mỗi `item_id`. Xóa dòng khỏi đơn vẫn giữ quan hệ này. Chuyển dòng sang đơn khác gây `VALIDATION_ERROR`. Khi gặp xung đột, tra `ops.quarantine` theo `run_id`, sửa nguồn rồi chạy lại.
+- Chỉ các phiên bản thực sự ghi vào staging mới được ghi vào lịch sử. Lịch sử, staging, kết quả kiểm định thành công và checkpoint cùng commit. Nếu công bố thất bại, bản sửa của phiên bản chưa từng công bố có thể dùng lại thời điểm cũ. Khi sửa phiên bản đã công bố, nguồn phải cấp `updated_at` mới hơn.
+
+### Lần nhận có thời gian nguồn sai
+
+Nếu API trả đơn có ID hợp lệ nhưng `updated_at` sai, pipeline giữ đơn gây lỗi và dừng ở `EXTRACT_ERROR`. Với CSV, lỗi thời gian nguồn được phát hiện khi chuẩn hóa. Từ phiên bản 4, mỗi payload sai thời gian có `source_updated_at IS NULL`, nhận diện theo loại nguồn, ID và hash. Mỗi lượt nhận có một liên kết riêng với thời điểm ghi nhận trong database. Truy vấn bằng tài khoản sở hữu schema.
+
+```sql
+SELECT r.source_type, r.source_id, r.id, r.first_seen_run_id,
+       i.run_id, i.observed_at, p.status, q.error_code
+FROM raw.invalid_observations i
+JOIN raw.records r ON r.id = i.record_id
+JOIN ops.pipeline_runs p ON p.run_id = i.run_id
+LEFT JOIN ops.quarantine q ON q.run_id = i.run_id
+ORDER BY r.id, i.run_id;
+```
+
+## Thử nâng cấp và phục hồi
+
+1. Dừng đồng bộ, giữ bản nguồn tương ứng checkpoint, dùng `pg_dump -Fc` tạo bản sao lưu. Dùng `createdb` tạo database thử trống rồi chạy `pg_restore --exit-on-error -d <db_thu> <tep_dump>` với các role tương ứng. Xác minh đích bằng `SELECT current_database();`. Chỉ thực hiện các bước thử dưới đây trên bản sao.
+2. Từ thư mục gốc, mở `psql -X -v ON_ERROR_STOP=1 -d <db_thu>` bằng tài khoản sở hữu bảng. Ghi lại kết quả đối chiếu dưới đây trước khi thử, sau mỗi lần nâng cấp và sau phục hồi.
+
+```sql
+SELECT (SELECT count(*) FROM raw.records) AS raw_rows,
+       (SELECT count(*) FROM stg.orders) AS orders,
+       (SELECT count(*) FROM stg.order_items) AS items,
+       (SELECT count(*) FROM stg.refunds) AS refunds,
+       (SELECT sum(event_net_sales_cents) FROM mart.daily_sales) AS net_cents,
+       c.source_name, c.run_id, c.last_successful_upper
+FROM (SELECT 1) seed LEFT JOIN ops.checkpoints c ON true;
+```
+
+3. Chạy khối sau trong `psql` trên bản sao trước mốc 8. Sau `ROLLBACK`, `SELECT to_regclass('raw.accepted_versions');` phải trả về NULL. Tiếp theo chạy lại khối hai lần với `COMMIT` thay cho `ROLLBACK`. Hai lần phải trả cùng số dòng, chỉ có một bản ghi phiên bản 4, các số đối chiếu ở bước 2 giữ nguyên.
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(724001);
+\i sql/004_accepted_history.sql
+SELECT (SELECT count(*) FROM raw.schema_migrations WHERE version = 4) AS applied,
+       (SELECT count(*) FROM raw.accepted_versions) AS versions,
+       (SELECT count(*) FROM raw.item_owners) AS owners,
+       (SELECT count(*) FROM raw.unverified_legacy) AS unverified;
+ROLLBACK;
+```
+
+4. Kiểm tra `check --sql-only` trên bản sao đã nâng cấp. Nếu cần quay lại sau khi commit, giữ các tiến trình ghi ở trạng thái dừng, khôi phục dump vào một database riêng và đối chiếu trước khi chuyển kết nối về phiên bản cũ. Nếu đã có lượt mới, giữ cả database mới và nguồn để đối soát, phát lại phần phát sinh sau bản sao lưu. Tránh chạy pipeline cũ trên schema mới vì nó sẽ bỏ qua lịch sử công bố.
+
+### Phạm vi dữ liệu cũ
+
+Migration lấy `published_run_id` và hash từ staging hiện hành. Với dòng hàng còn tồn tại, lượt công bố hiện hành là bằng chứng sớm nhất mà migration có thể xác nhận. Các dòng đã biến mất trước khi nâng cấp có thể thiếu thông tin chủ. Truy vấn sau liệt kê các bản raw chưa chứng minh được tại thời điểm chuyển đổi.
+
+```sql
+SELECT r.id, r.source_type, r.source_id, r.source_updated_at,
+       r.payload_hash, r.first_seen_run_id
+FROM raw.unverified_legacy u JOIN raw.records r ON r.id = u.record_id
+ORDER BY r.source_type, r.source_id, r.id;
+```
+
+Danh sách được chốt khi nâng cấp. Thời gian thay thế mà mã cũ từng ghi cho payload lỗi vẫn được giữ nguyên. Muốn bổ sung các phiên bản và chủ cũ, cần snapshot đã xác nhận của từng lần công bố liên quan. Chỉ dựa vào trạng thái thành công của lượt thấy đầu có thể nhận nhầm cả khoản hoàn đang chờ.
+
+## Kết quả thử trên PostgreSQL 17
+
+Trên bản sao dữ liệu demo của `1d0b16b`, sau thử hoàn tác, áp dụng hai lần và phục hồi dump vào database riêng, cả ba đường kiểm tra đều giữ 10.908 bản raw, 10.000 đơn, 16.841 dòng, 908 khoản hoàn, 86.250.150 cent và checkpoint lượt 3 cùng mốc thời gian. Cả hai lần áp dụng đều có 10.908 phiên bản, 16.841 chủ và 0 bản chưa xác minh. Cả 14 kiểm tra SQL trên bản sao đã nâng cấp đều đạt. [Kiểm thử tích hợp](../tests/test_integration_db.py) còn mô phỏng một bản cũ chưa xác minh và một bản được công bố sau lần đầu thất bại.
+
+### Đo thời gian đồng bộ ngày 14/12/2026
+
+Chạy [cùng kịch bản](BENCHMARK.md#reproduce-the-experiment) với seed 20261213, trên cùng dịch vụ PostgreSQL 17 và mock API đã sẵn sàng. Mỗi lượt thử dùng một database mới. So sánh [9 lần đồng bộ trên main](benchmarks/m8-before.csv) ở `1d0b16b` với [9 lần trên mốc 8](benchmarks/m8-after.csv) ở `e590d84`. Bảng ghi trung vị và khoảng nhỏ nhất đến lớn nhất của ba lần thử, tính bằng giây.
+
+| Bước | Pipeline trước | Pipeline sau | Gồm Compose trước | Gồm Compose sau |
+|---|---:|---:|---:|---:|
+| Nạp đủ | 12,360 (11,039–12,393) | 12,267 (12,133–12,710) | 14,704 (13,381–14,726) | 14,854 (14,515–14,939) |
+| Chạy lại | 0,821 (0,787–0,842) | 0,832 (0,782–1,372) | 3,177 (2,952–3,322) | 3,405 (3,140–5,146) |
+| Thêm 5 khoản hoàn | 0,937 (0,832–1,205) | 0,858 (0,798–0,889) | 3,392 (3,340–3,636) | 3,021 (2,946–3,282) |
+
+Cả 18 lượt đều qua `check --acceptance`. Khi chạy lại, số bản raw mới bằng 0 và doanh số giữ nguyên 86.270.000 cent. Năm khoản hoàn muộn giảm doanh số còn 86.250.150 cent.
+
+Tra lịch sử dùng tối đa ba truy vấn theo lô cho đơn, khoản hoàn và chủ dòng hàng. Ghi lịch sử dùng tối đa ba lệnh `INSERT ... SELECT`. Thời gian trung vị bên trong pipeline khi chạy lại tăng 11 ms, với một lượt lên tới 1,372 giây. Ba mẫu mỗi bước chưa đủ để kết luận về xu hướng hiệu năng. Hai bước tăng dần chỉ đọc lại CSV vì không có đơn trong cửa sổ 48 giờ.

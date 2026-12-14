@@ -6,6 +6,8 @@ Pipeline dữ liệu tích hợp (Orders API + Refunds CSV -> PostgreSQL 17 -> M
 
 Với 10.000 đơn giả lập, chạy lại cùng nguồn tạo **0 phiên bản raw mới**. Năm khoản hoàn đến muộn làm doanh số ròng giảm **198,50 USD**. Khi lô tiếp theo bị từ chối, dashboard vẫn hiển thị số liệu của lần công bố thành công gần nhất.
 
+Trước khi chạy `sync` trên database cũ, hãy [sao lưu và thử nâng cấp lịch sử công bố](docs/ACCEPTED_HISTORY.md). Lượt đồng bộ đầu tiên tự áp dụng migration 004. Từ đó, pipeline phát hiện xung đột với phiên bản đã công bố và giữ chủ của cả những dòng hàng đã bị xóa khỏi đơn.
+
 ## Cấu trúc mã nguồn
 
 1. `commerce_hub/generate.py`: Sinh dữ liệu synthetic (10.000 đơn hàng, kênh `web`/`marketplace`, `USD`), `refunds.csv`, `manifest.json` và tiện ích thêm late refund.
