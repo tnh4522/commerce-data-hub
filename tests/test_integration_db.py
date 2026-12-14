@@ -128,11 +128,14 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertEqual(all_channels["Net sales"], [(42,)])
             self.assertEqual(all_channels["Merchandise"], [(48,)])
             self.assertEqual(all_channels["Refunds"], [(6,)])
-            latest, = all_channels["Latest sync and current publication"]
-            self.assertGreater(latest[0], published.run_id)
-            self.assertEqual(latest[1:3], ("failed", published.run_id))
-            self.assertIsNotNone(latest[3])
-            self.assertEqual(latest[4], 1)
+            latest = all_channels["Latest sync and current publication"]
+            self.assertEqual(latest[0][1], f"{published.run_id + 1} · failed")
+            self.assertEqual(latest[0][3], f"{published.run_id} · 14/14 passed")
+            self.assertEqual(latest[0][5], "Not recorded")
+            self.assertEqual(latest[1][1:4], ("Not run", "Cutoff (UTC+7)", "2026-10-05 07:00:00"))
+            self.assertIsNotNone(latest[2][3])
+            self.assertEqual(latest[3][1], "1")
+            self.assertEqual(latest[4][5], "? / ?")
             differences = all_channels["Staging minus marts (orders and USD cents)"]
             self.assertEqual(len(differences), 3)
             for _, orders, merchandise, refunds, net in differences:
@@ -157,6 +160,37 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 self.assertEqual(empty[name], [])
             self.assertEqual(empty["Daily net sales by channel (USD)"], [])
             self.assertEqual(empty["Products by original paid date (USD)"], [])
+
+    def test_operations_matches_the_checked_run_even_when_cutoff_is_reused(self) -> None:
+        sql = (DASHBOARD_DIR / "05_data_operations_runs.sql").read_text(encoding="utf-8")
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            run_check(self.db_url, data_dir=self.tmp_dir, record=True)
+            path = self.tmp_dir / "refunds.csv"
+            with path.open("a", encoding="utf-8") as out:
+                out.write("WAIT,ORD000001,ITM0000001,USD,succeeded,100,2026-10-02T05:00:00Z,2026-10-05T00:00:00Z\n")
+            second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            with psycopg.connect(self.db_url, row_factory=dict_row) as conn:
+                row = conn.execute(sql).fetchone()
+                self.assertEqual(row["published_run_id"], second.run_id)
+                self.assertEqual(row["published_upper"], BASE_TIME)
+                self.assertGreaterEqual(row["age_seconds"], 0)
+                self.assertEqual(row["pending_at_sync"], 1)
+                self.assertIsNone(row["check_id"])
+                self.assertIsNone(row["pending_orders"])
+                conn.commit()
+                verified = run_check(self.db_url, data_dir=self.tmp_dir, record=True)
+                self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
+                row = conn.execute(sql).fetchone()
+                self.assertEqual((row["status"], row["check_result"]), ("failed", "Not run"))
+                self.assertEqual(row["check_id"], verified["check_id"])
+                self.assertEqual(row["checked_at"], datetime.fromisoformat(verified["checked_at"]))
+                self.assertEqual((row["checkpoint_status"], row["snapshot_status"]), ("PASS", "PENDING"))
+                self.assertEqual((row["pending_orders"], row["pending_refunds"]), ("0", "1"))
+                conn.execute("DELETE FROM ops.quality_results WHERE run_id = %s AND check_name = 'orders_have_items'",
+                             (second.run_id,))
+                self.assertEqual(conn.execute(sql).fetchone()["published_checks"], "Incomplete")
+                conn.rollback()
 
     def test_acceptance_requires_complete_10000_order_snapshot(self) -> None:
         snapshot = self.tmp_dir / "generated"

@@ -510,7 +510,7 @@ def run_sync(
                 cur.execute(
                     """
                     INSERT INTO ops.checkpoints (source_name, last_successful_upper, updated_at, run_id)
-                    VALUES (%s, %s, NOW(), %s)
+                    VALUES (%s, %s, clock_timestamp(), %s)
                     ON CONFLICT (source_name) DO UPDATE SET
                         last_successful_upper = EXCLUDED.last_successful_upper,
                         updated_at = NOW(),
@@ -523,7 +523,7 @@ def run_sync(
                     UPDATE ops.pipeline_runs
                     SET status = 'success',
                         orders_published = %s, refunds_published = %s, refunds_pending = %s,
-                        finished_at = NOW()
+                        finished_at = clock_timestamp()
                     WHERE run_id = %s
                     """,
                     (len(orders_to_publish), len(refunds_to_publish), refunds_pending, run_id),

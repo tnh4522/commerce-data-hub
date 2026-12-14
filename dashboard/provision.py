@@ -25,7 +25,8 @@ FILTERS = {
 
 
 class Metabase:
-    def __init__(self, username: str, password: str):
+    def __init__(self, username: str, password: str, *, source: str = SOURCE):
+        self.source = source
         self.headers = {"Content-Type": "application/json"}
         session = self.request("POST", "/session", {"username": username, "password": password})
         self.headers["X-Metabase-Session"] = session["id"]
@@ -43,10 +44,10 @@ class Metabase:
     def database(self) -> int:
         db_name = os.environ.get("POSTGRES_DB", "commerce")
         databases = self.request("GET", "/database")["data"]
-        db = next((item for item in databases if item["name"] == SOURCE), None)
+        db = next((item for item in databases if item["name"] == self.source), None)
         if db is None:
             db = self.request("POST", "/database", {
-                "name": SOURCE,
+                "name": self.source,
                 "engine": "postgres",
                 "details": {
                     "host": "postgres", "port": 5432, "dbname": db_name,
@@ -58,7 +59,7 @@ class Metabase:
             "native": {"query": "SELECT current_user, current_database(), to_regclass('mart.daily_sales') IS NOT NULL"},
         })
         if probe.get("data", {}).get("rows") != [["hub_reader", db_name, True]]:
-            raise RuntimeError(f"Check the reader connection '{SOURCE}' and run sync before provisioning.")
+            raise RuntimeError(f"Check the reader connection '{self.source}' and run sync before provisioning.")
         return db["id"]
 
     def collection(self) -> int:
@@ -161,12 +162,27 @@ def cards():
     yield 1, "Products by original paid date (USD)", sku_table, "table", {}, (0, 3, 24, 8)
 
     latest = f"""
-        SELECT run_id AS "Latest run", status AS "Status", published_run_id AS "Published run",
-               published_at AS "Published at", quarantine_count AS "Quarantined",
-               checks_passed AS "Passed", checks_failed AS "Failed"
-        FROM ({runs}) history ORDER BY run_id DESC LIMIT 1
+        SELECT panel.* FROM (SELECT * FROM ({runs}) history ORDER BY run_id DESC LIMIT 1) h
+        CROSS JOIN LATERAL (VALUES
+            ('Run', h.run_id || ' · ' || h.status,
+             'Run', h.published_run_id || ' · ' || COALESCE(h.published_checks, 'Not run'),
+             'Check', COALESCE('#' || h.check_id || ' · ' || h.scope ||
+                      CASE WHEN h.audit_passed THEN ' · PASS' ELSE ' · FAIL' END, 'Not recorded')),
+            ('SQL checks', h.check_result,
+             'Cutoff (UTC+7)', to_char(h.published_upper AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS'),
+             'Checked (UTC+7)', to_char(h.checked_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS')),
+            ('New raw', h.new_raw_versions::text,
+             'Published (UTC+7)', to_char(h.published_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS'),
+             'Checkpoint', h.checkpoint_status),
+            ('Quarantined', h.quarantine_count::text,
+             'Age', h.age_seconds / 60 || 'm ' || mod(h.age_seconds, 60) || 's',
+             'Snapshot', h.snapshot_status),
+            ('Orders / refunds', COALESCE(h.orders_published || ' / ' || h.refunds_published, 'Unknown'),
+             'Refunds waiting at sync', COALESCE(h.pending_at_sync::text, 'Unknown'),
+             'Waiting orders / refunds', COALESCE(h.pending_orders, '?') || ' / ' || COALESCE(h.pending_refunds, '?'))
+        ) AS panel("Latest attempt", "Result", "Publication", "Current data", "Reconciliation", "Last check")
     """
-    yield 2, "Latest sync and current publication", latest, "table", {}, (0, 0, 24, 4)
+    yield 2, "Latest sync and current publication", latest, "table", {}, (0, 0, 24, 7)
     differences = f"""
         SELECT diff.* FROM ({reconciliation}) totals
         CROSS JOIN LATERAL (VALUES
@@ -175,8 +191,15 @@ def cards():
             ('Product', NULL, diff_product_merchandise_cents, diff_product_refunds_cents, diff_product_net_cents)
         ) AS diff("Report", "Paid orders", "Merchandise", "Refunds", "Net sales")
     """
-    yield 2, "Staging minus marts (orders and USD cents)", differences, "table", {}, (0, 4, 24, 5)
-    yield 2, "Sync history", runs, "table", {}, (0, 9, 24, 7)
+    yield 2, "Staging minus marts (orders and USD cents)", differences, "table", {}, (0, 7, 24, 5)
+    history = f"""
+        SELECT run_id AS "Run", status AS "Status", mode AS "Mode", check_result AS "SQL checks",
+               orders_published AS "Orders", refunds_published AS "Refunds", new_raw_versions AS "New raw",
+               to_char(window_upper AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS') AS "Cutoff (UTC+7)",
+               duration_seconds AS "Seconds", split_part(error_message, ' ', 1) AS "Error code"
+        FROM ({runs}) history ORDER BY run_id DESC
+    """
+    yield 2, "Sync history", history, "table", {}, (0, 12, 24, 7)
 
 
 def provision(client: Metabase) -> int:
