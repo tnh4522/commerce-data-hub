@@ -471,6 +471,15 @@ def select_latest_orders(records: list[NormalizedOrder]) -> dict[str, Normalized
                     entity_type="order_item",
                     entity_id=item.item_id,
                 )
+    # Only current lines define the fixed demo catalog, across every channel.
+    labels: dict[str, str] = {}
+    for order in latest.values():
+        for item in order.items:
+            if labels.setdefault(item.sku, item.product_name) != item.product_name:
+                raise ValidationError(
+                    f"Conflicting product_name for SKU {item.sku} on item {item.item_id}",
+                    entity_type="order_item", entity_id=item.item_id,
+                )
     return latest
 
 

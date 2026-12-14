@@ -160,12 +160,12 @@ def _measures(record: dict[str, Any]) -> dict[str, Any]:
             result["refunded_order_rate_pct"] = (
                 None if value is None else (value * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             )
-        elif field != "product_name":
+        else:
             result[field] = value
     return result
 
 
-def _mart_errors(rows: Cursor, expected: dict, keys: tuple[str, ...]) -> list[str]:
+def _row_errors(rows: Cursor, expected: dict, keys: tuple[str, ...]) -> list[str]:
     errors = []
     seen = set()
     for row in rows:
@@ -199,12 +199,12 @@ def _compare_publication(
             f"{name} expected={value} db={db_totals[name]}"
             for name, value in ref["totals"].items() if value != db_totals[name]
         ],
-        "mart.daily_sales": _mart_errors(
+        "mart.daily_sales": _row_errors(
             cur.execute("SELECT * FROM mart.daily_sales"),
             ref["daily_sales"],
             ("event_date_vn", "channel", "currency"),
         ),
-        "mart.daily_order_cohorts": _mart_errors(
+        "mart.daily_order_cohorts": _row_errors(
             cur.execute(
                 """
                 SELECT paid_date_vn, channel, currency, paid_orders, refunded_orders,
@@ -218,7 +218,7 @@ def _compare_publication(
             ref["cohorts"],
             ("paid_date_vn", "channel", "currency"),
         ),
-        "mart.product_sales": _mart_errors(
+        "mart.product_sales": _row_errors(
             cur.execute("SELECT * FROM mart.product_sales"),
             ref["product_sales"],
             ("paid_date_vn", "channel", "currency", "sku"),
@@ -240,6 +240,7 @@ def reconcile(
         "manifest.json": None,
         "orders.json": None,
         "refunds.csv": None,
+        "stg.order_items": None,
         "reference totals": None,
         "mart.daily_sales": None,
         "mart.daily_order_cohorts": None,
@@ -290,10 +291,12 @@ def reconcile(
     if available.intersection(files[:2]):
         report.inspect_history(cur, eligible_orders, eligible_refunds)
 
+    latest_orders = None
     if orders is not None:
         try:
+            latest_orders = select_latest_orders(eligible_orders)
             sections["orders.json"] = _compare_versions(
-                report, "orders", select_latest_orders(eligible_orders), len(eligible_orders),
+                report, "orders", latest_orders, len(eligible_orders),
                 [o.order_id for o in orders if o.updated_at >= upper],
                 cur.execute("SELECT order_id AS id, updated_at, payload_hash FROM stg.orders"),
                 upper - lookback, snapshot=snapshot,
@@ -326,6 +329,17 @@ def reconcile(
         if acceptance:
             sections["acceptance"] = ["Checkpoint source versions unavailable"]
         return report
+
+    if latest_orders is not None:
+        # An edit to a staging line need not change the order's stored payload hash.
+        expected_items = {
+            (order.order_id, item.item_id): {"sku": item.sku, "product_name": item.product_name}
+            for order in latest_orders.values() for item in order.items
+        }
+        sections["stg.order_items"] = _row_errors(
+            cur.execute("SELECT order_id, item_id, sku, product_name FROM stg.order_items"),
+            expected_items, ("order_id", "item_id"),
+        )
 
     try:
         sections.update(_compare_publication(cur, eligible_orders, eligible_refunds, db_totals))

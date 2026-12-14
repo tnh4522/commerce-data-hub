@@ -177,12 +177,15 @@ def cards():
             ('Quarantined', h.quarantine_count::text,
              'Age', h.age_seconds / 60 || 'm ' || mod(h.age_seconds, 60) || 's',
              'Snapshot', h.snapshot_status),
-            ('Orders / refunds', COALESCE(h.orders_published || ' / ' || h.refunds_published, 'Unknown'),
+            ('Published orders / refunds', COALESCE(h.orders_published || ' / ' || h.refunds_published, 'Unknown'),
              'Refunds waiting at sync', COALESCE(h.pending_at_sync::text, 'Unknown'),
-             'Waiting orders / refunds', COALESCE(h.pending_orders, '?') || ' / ' || COALESCE(h.pending_refunds, '?'))
+             'Waiting orders / refunds', COALESCE(h.pending_orders, '?') || ' / ' || COALESCE(h.pending_refunds, '?')),
+            ('Fetched orders / refunds', h.orders_fetched || ' / ' || h.refunds_fetched,
+             'Window start (VN)', to_char(h.published_lower AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS'),
+             'History', COALESCE(h.history_status, 'Unknown'))
         ) AS panel("Latest attempt", "Result", "Publication", "Current data", "Reconciliation", "Last check")
     """
-    yield 2, "Latest sync and current publication", latest, "table", {}, (0, 0, 24, 7)
+    yield 2, "Latest sync and current publication", latest, "table", {}, (0, 0, 24, 8)
     differences = f"""
         SELECT diff.* FROM ({reconciliation}) totals
         CROSS JOIN LATERAL (VALUES
@@ -191,15 +194,18 @@ def cards():
             ('Product', NULL, diff_product_merchandise_cents, diff_product_refunds_cents, diff_product_net_cents)
         ) AS diff("Report", "Paid orders", "Merchandise", "Refunds", "Net sales")
     """
-    yield 2, "Staging minus marts (orders and USD cents)", differences, "table", {}, (0, 7, 24, 5)
+    yield 2, "Staging minus marts (orders and USD cents)", differences, "table", {}, (0, 8, 24, 5)
     history = f"""
         SELECT run_id AS "Run", status AS "Status", mode AS "Mode", check_result AS "SQL checks",
-               orders_published AS "Orders", refunds_published AS "Refunds", new_raw_versions AS "New raw",
+               orders_fetched || ' / ' || COALESCE(orders_published::text, '?') AS "Orders in / out",
+               refunds_fetched || ' / ' || COALESCE(refunds_published::text, '?') AS "Refunds in / out",
+               new_raw_versions AS "New raw",
+               to_char(window_lower AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS') AS "Start (VN)",
                to_char(window_upper AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS') AS "Cutoff (UTC+7)",
                duration_seconds AS "Seconds", split_part(error_message, ' ', 1) AS "Error code"
         FROM ({runs}) history ORDER BY run_id DESC
     """
-    yield 2, "Sync history", history, "table", {}, (0, 12, 24, 7)
+    yield 2, "Sync history", history, "table", {}, (0, 13, 24, 7)
 
 
 def provision(client: Metabase) -> int:
@@ -254,7 +260,7 @@ def provision(client: Metabase) -> int:
             "parameter_mappings": mappings, "visualization_settings": {},
         })
     client.request("PUT", f"/dashboard/{dashboard_id}", {
-        "tabs": tabs, "dashcards": dashcards, "parameters": dashboard_parameters(),
+        "tabs": tabs, "dashcards": dashcards, "parameters": dashboard_parameters(), "width": "full",
     })
     return dashboard_id
 

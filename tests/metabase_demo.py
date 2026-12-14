@@ -58,6 +58,7 @@ def inventory(client, dashboard_id):
     expect(sorted((item["model"], item["name"]) for item in items),
            sorted([("dashboard", NAME)] + [("card", title) for _, title, *_ in cards()]))
     board = client.request("GET", f"/dashboard/{dashboard_id}")
+    expect(board["width"], "full")
     expect([t["name"] for t in board["tabs"]], list(TABS))
     expect(len(board["dashcards"]), 14)
     positions = {d["card"]["name"]: d for d in board["dashcards"]}
@@ -118,6 +119,8 @@ def verify_fixture(client):
     for title in ("AOV before refunds", "AOV after refunds", "Orders refunded", "Daily net sales by channel (USD)"):
         expect(query(client, board, title, start="2026-09-01", end="2026-09-01"), [])
     expect(query(client, board, LATEST)[0][5], "Not recorded")
+    expect(query(client, board, "Sync history")[0][4:6], ["3 / 3", "1 / 1"])
+    expect(len(query(client, board, DIFF)), 3)
     print("Fixture passed via Metabase: all, web, marketplace, refund -6 USD, AOV 12 USD, empty range")
 
 def verify_demo(client, stage):
@@ -131,7 +134,9 @@ def verify_demo(client, stage):
         expect(identities(board), saved)
     failed = stage == "failure"
     published = 3 if failed else 5
-    latest = query(client, board, LATEST)
+    results = {title: query(client, board, title) for _, title, *_ in cards()}
+    expect(len(results), 14)
+    latest = results[LATEST]
     expect(latest[0][1], "4 · failed" if failed else "5 · success")
     expect(latest[0][3], f"{published} · 14/14 passed")
     expect(latest[1][1], "Not run" if failed else "14/14 passed")
@@ -139,16 +144,26 @@ def verify_demo(client, stage):
     expect(latest[2][5], "PASS")
     expect(latest[3][5], "CURRENT")
     expect(latest[4][5], "0 / 0")
-    differences = query(client, board, DIFF)
+    expect(latest[4][1], "0 / 0")
+    expect(latest[4][3], "0")
+    expect(latest[5][1], "0 / 1" if failed else "0 / 908")
+    expect(latest[5][5], "PASS")
+    differences = results[DIFF]
     expect(sorted(row[0] for row in differences), ["Event day", "Paid cohort", "Product"])
     for name, orders, *amounts in differences:
         expect(orders, 0 if name == "Paid cohort" else None)
         expect(amounts, [0, 0, 0])
-    expect(query(client, board, "Net sales"), [[862501.5]])
-    expect(query(client, board, "Paid orders"), [[8509]])
-    expect(query(client, board, "AOV after refunds"), [[101.36]])
-    history = query(client, board, "Sync history")
+    expect(results["Net sales"], [[862501.5]])
+    expect(results["Paid orders"], [[8509]])
+    expect(results["AOV after refunds"], [[101.36]])
+    history = results["Sync history"]
     expect([row[0] for row in history], list(range(4 if failed else 5, 0, -1)))
+    by_run = {row[0]: row for row in history}
+    expect(by_run[1][4:6], ["10000 / 10000", "903 / 903"])
+    expect(by_run[3][4:6], ["0 / 0", "908 / 5"])
+    expect(by_run[4][4:6], ["0 / 0", "1 / 0"])
+    expect(latest[5][3], by_run[published][7])
+    expect(latest[1][3], by_run[published][8])
     print(f"Dashboard {board['id']} ({stage}): publication {published}, net 862501.50 USD, three reports match")
 
 

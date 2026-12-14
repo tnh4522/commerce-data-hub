@@ -43,6 +43,12 @@ docker compose run --rm -T pipeline python -m commerce_hub check --require-curre
 - Nếu tệp chỉ chứa thay đổi, dùng `check --changes --data-dir <thư_mục>`, kể cả khi có cả hai tệp. Lệnh chỉ kiểm ID được cung cấp và bỏ qua manifest, tổng tham chiếu và các mart toàn nguồn. Chỉ từ nội dung tệp không thể xác định chắc chắn phạm vi của nguồn.
 - Khi thiếu một tệp hoặc có ID đã công bố bị thiếu trong snapshot, phạm vi là `incomplete`. Nếu nguồn chỉ giữ phiên bản tương lai của ID đã công bố, cần bản nguồn cũ để xác minh tại checkpoint. `--sql-only` bỏ qua toàn bộ tệp.
 
+### Khóa báo cáo và nhãn sản phẩm
+
+`no_duplicate_keys` kiểm tra khóa đơn hàng, doanh số ngày, cohort và sản phẩm. Hai báo cáo cuối dùng ngày thanh toán tại Việt Nam, kênh và tiền tệ. Báo cáo sản phẩm có thêm SKU. Dòng trùng vẫn bị chặn khi mọi số đo bằng 0.
+
+Danh mục demo dùng một tên cho mỗi SKU. Khi có snapshot đầy đủ, xem `coverage["stg.order_items"]` để đối chiếu SKU và tên theo mã đơn, mã dòng, rồi xem `coverage["mart.product_sales"]` để đối chiếu nhãn báo cáo. `--sql-only` phát hiện các nhãn không nhất quán trong database. Nếu cả staging và báo cáo cùng mang một tên sai, cần tệp nguồn để phát hiện sai lệch.
+
 ### Đọc kết quả theo nguồn
 
 Trong `source_counts.orders` và `source_counts.refunds`, `eligible` đếm các dòng có `updated_at < upper`, `pending` đếm các dòng còn lại. So sánh staging theo phiên bản đủ điều kiện mới nhất của từng ID. Các bộ đếm dưới đây tính theo ID. Nguồn chưa kiểm có giá trị `null`.
