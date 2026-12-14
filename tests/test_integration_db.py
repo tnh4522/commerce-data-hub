@@ -294,7 +294,10 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 SELECT (SELECT jsonb_agg(o ORDER BY order_id) FROM stg.orders o),
                        (SELECT jsonb_agg(i ORDER BY item_id) FROM stg.order_items i),
                        (SELECT jsonb_agg(r ORDER BY refund_id) FROM stg.refunds r),
-                       (SELECT jsonb_agg(c ORDER BY source_name) FROM ops.checkpoints c)
+                       (SELECT jsonb_agg(c ORDER BY source_name) FROM ops.checkpoints c),
+                       (SELECT jsonb_agg(a ORDER BY source_type, source_id, source_updated_at)
+                        FROM raw.accepted_versions a),
+                       (SELECT jsonb_agg(o ORDER BY item_id) FROM raw.item_owners o)
                 """
             ).fetchone()
 
@@ -448,6 +451,142 @@ class DatabaseIntegrationTests(unittest.TestCase):
         with _ApiServerContext(path) as api:
             self._assert_failed_sync(api, "VALIDATION_ERROR")
 
+    def test_superseded_order_and_refund_conflicts_and_exact_replay(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        order = json.loads(path.read_text(encoding="utf-8"))[1]
+        refunds = self.tmp_dir / "refunds.csv"
+        original = refunds.read_text(encoding="utf-8")
+        newer = original.replace(",600,", ",700,").replace("05:05:00Z", "05:07:00Z")
+        with _ApiServerContext(path) as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            revised = dict(order, updated_at=BASE_TIME.isoformat(), channel="marketplace")
+            refunds.write_text(newer, encoding="utf-8")
+            with patch.object(OrdersApiClient, "fetch_orders", return_value=[revised]):
+                second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((second.orders_published, second.refunds_published), (1, 1))
+
+            # The original timestamp no longer exists in staging. Check even
+            # when a newer refund is present in the same file.
+            changed = original.splitlines()[1].replace(",600,", ",800,")
+            refunds.write_text(newer + changed + "\n", encoding="utf-8")
+            self._assert_failed_sync(api, "VERSION_CONFLICT")
+            refunds.write_text(original, encoding="utf-8")
+            with patch.object(OrdersApiClient, "fetch_orders", return_value=[dict(order, customer_id="CHANGED")]):
+                self._assert_failed_sync(api, "VERSION_CONFLICT", full=True)
+            replay = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
+            self.assertEqual((replay.new_raw_versions, replay.orders_published, replay.refunds_published), (0, 0, 0))
+        with psycopg.connect(self.db_url) as conn:
+            rows = conn.execute(
+                """SELECT source_type, array_agg(published_run_id ORDER BY source_updated_at)
+                   FROM raw.accepted_versions WHERE source_id IN ('ORD000002', 'REF000001')
+                   GROUP BY source_type ORDER BY source_type"""
+            ).fetchall()
+            self.assertEqual(rows, [(t, [first.run_id, second.run_id]) for t in ("order", "refund")])
+            self.assertEqual(conn.execute("SELECT amount_cents FROM stg.refunds").fetchone(), (700,))
+            self.assertEqual(conn.execute("SELECT channel FROM stg.orders WHERE order_id='ORD000002'").fetchone(),
+                             ("marketplace",))
+
+    def test_removed_item_keeps_first_owner_and_rejected_order_does_not_reserve_version(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        _, owner, other = json.loads(path.read_text(encoding="utf-8"))
+        with _ApiServerContext(path) as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            owner["updated_at"] = BASE_TIME.isoformat()
+            owner["items"][0]["item_id"] = "REPLACEMENT"
+            with patch.object(OrdersApiClient, "fetch_orders", return_value=[owner]):
+                run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            other["updated_at"] = "2026-10-05T12:00:00Z"
+            other["items"][0]["item_id"] = "ITM0000002"
+            with patch.object(OrdersApiClient, "fetch_orders", return_value=[other]):
+                self._assert_failed_sync(api, "VALIDATION_ERROR")
+                other["items"][0]["item_id"] = "CORRECTED"
+                fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual(fixed.orders_published, 1)
+        with psycopg.connect(self.db_url) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT order_id, first_known_run_id FROM raw.item_owners WHERE item_id='ITM0000002'"
+            ).fetchone(), ("ORD000002", first.run_id))
+
+    def test_bad_source_time_has_one_identity_and_one_observation_per_failed_run(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        order = json.loads(path.read_text(encoding="utf-8"))[1]
+        refunds = self.tmp_dir / "refunds.csv"
+        original = refunds.read_text(encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            refunds.write_text(original.replace("2026-10-02T05:05:00Z", "bad"), encoding="utf-8")
+            for upper in (BASE_TIME, NEXT_TIME):
+                self._assert_failed_sync(api, "VALIDATION_ERROR", upper_override=upper)
+            refunds.write_text(original, encoding="utf-8")
+            page = {"orders": [dict(order, updated_at="bad")], "next_cursor": None}
+            with patch.object(OrdersApiClient, "_get_json", return_value=page):
+                for upper in (BASE_TIME, NEXT_TIME):
+                    self._assert_failed_sync(api, "EXTRACT_ERROR", upper_override=upper)
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+        with psycopg.connect(self.db_url) as conn:
+            rows = conn.execute(
+                """SELECT r.source_type, count(DISTINCT r.id), count(DISTINCT o.run_id),
+                          min(o.run_id) = min(r.first_seen_run_id), sum(p.new_raw_versions)
+                   FROM raw.records r JOIN raw.invalid_observations o ON o.record_id = r.id
+                   JOIN ops.pipeline_runs p USING (run_id)
+                   WHERE r.source_updated_at IS NULL AND p.status='failed'
+                   GROUP BY r.source_type ORDER BY r.source_type"""
+            ).fetchall()
+            self.assertEqual(rows, [(t, 1, 2, True, 1) for t in ("order", "refund")])
+
+    def test_rejected_and_deferred_refunds_do_not_claim_a_version(self) -> None:
+        path = self.tmp_dir / "refunds.csv"
+        original = path.read_text(encoding="utf-8")
+        deferred = original.replace("2026-10-02T05:05:00Z", BASE_TIME.isoformat())
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            path.write_text(deferred, encoding="utf-8")
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            self.assertEqual(first.refunds_published, 0)
+            path.write_text(deferred.replace(",600,", ",9999,"), encoding="utf-8")
+            self._assert_failed_sync(api, "VALIDATION_ERROR")
+            path.write_text(deferred.replace(",600,", ",500,"), encoding="utf-8")
+            fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual(fixed.refunds_published, 1)
+        with psycopg.connect(self.db_url) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM raw.records WHERE source_type='refund'"
+            ).fetchone(), (3,))
+            self.assertEqual(conn.execute(
+                "SELECT published_run_id FROM raw.accepted_versions WHERE source_type='refund'"
+            ).fetchall(), [(fixed.run_id,)])
+
+    def test_legacy_migration_uses_publication_proof_and_survives_reapplication(self) -> None:
+        # Build the pre-migration schema and simulate a version first seen on
+        # failure, later published, plus a different hash never published.
+        sql = ROOT_DIR / "sql"
+        migration = (sql / "004_accepted_history.sql").read_text(encoding="utf-8")
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute((sql / "001_schema.sql").read_text(encoding="utf-8"))
+            conn.execute("""
+                INSERT INTO ops.pipeline_runs (status, mode, window_lower, window_upper)
+                VALUES ('failed', 'full', now(), now()), ('success', 'full', now(), now());
+                INSERT INTO stg.orders (order_id, customer_id, channel, status, created_at, paid_at, updated_at,
+                                        currency, shipping_cents, tax_cents, total_cents, payload_hash, published_run_id)
+                VALUES ('O', 'C', 'web', 'paid', now(), now(), now(), 'USD', 0, 0, 10, 'accepted', 2);
+                INSERT INTO stg.order_items VALUES ('I','O','SKU','Product',1,10,0,2);
+                INSERT INTO stg.refunds VALUES ('R','O','I','USD','succeeded',5,now(),now(),'refunded',2);
+                INSERT INTO raw.records (source_type, source_id, source_updated_at, payload_hash, payload, first_seen_run_id)
+                VALUES ('order','O',now(),'accepted','{}',1), ('order','O',now(),'unknown','{}',2);
+            """)
+            conn.commit()
+            conn.execute(migration)
+            conn.rollback()
+            self.assertIsNone(conn.execute("SELECT to_regclass('raw.accepted_versions')").fetchone()[0])
+            init_schema(conn)
+            init_schema(conn)
+            self.assertEqual(conn.execute(
+                "SELECT payload_hash, published_run_id FROM raw.accepted_versions ORDER BY source_type"
+            ).fetchall(), [("accepted", 2), ("refunded", 2)])
+            self.assertEqual(conn.execute("SELECT * FROM raw.item_owners").fetchall(), [("I", "O", 2)])
+            self.assertEqual(conn.execute(
+                "SELECT payload_hash FROM raw.unverified_legacy u JOIN raw.records r ON r.id=u.record_id"
+            ).fetchall(), [("unknown",)])
+
     def test_raw_sql_and_publish_failures_recover_without_retagging_raw(self) -> None:
         sql_dir = self.tmp_dir / "sql"
         shutil.copytree(ROOT_DIR / "sql", sql_dir)
@@ -491,12 +630,13 @@ class DatabaseIntegrationTests(unittest.TestCase):
             with psycopg.connect(self.db_url) as conn:
                 rows = conn.execute(
                     """
-                    SELECT q.error_code FROM raw.records r
+                    SELECT q.error_code, a.published_run_id FROM raw.records r
+                    JOIN raw.accepted_versions a USING (source_type, source_id, source_updated_at, payload_hash)
                     JOIN ops.quarantine q ON q.run_id = r.first_seen_run_id
                     WHERE r.source_id = 'REF_NEW'
                     """
                 ).fetchall()
-                self.assertEqual(rows, [("READ_SQL_ERROR",)])
+                self.assertEqual(rows, [("READ_SQL_ERROR", recovered.run_id)])
             self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 3800)
 
     def test_advisory_lock_precedes_schema_setup_and_interrupted_run_is_closed(self) -> None:
