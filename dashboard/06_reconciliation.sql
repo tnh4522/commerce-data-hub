@@ -55,15 +55,18 @@ SELECT
     mc.merchandise_cents AS cohort_merchandise_cents,
     mp.merchandise_cents AS product_merchandise_cents,
     (si.merchandise_cents - md.merchandise_cents) AS diff_daily_merchandise_cents,
+    (si.merchandise_cents - mc.merchandise_cents) AS diff_cohort_merchandise_cents,
     (si.merchandise_cents - mp.merchandise_cents) AS diff_product_merchandise_cents,
     sr.refunds_cents AS stg_refunds_cents,
     md.refunds_cents AS daily_refunds_cents,
     mc.refunds_cents AS cohort_refunds_cents,
     mp.refunds_cents AS product_refunds_cents,
     (sr.refunds_cents - md.refunds_cents) AS diff_daily_refunds_cents,
+    (sr.refunds_cents - mc.refunds_cents) AS diff_cohort_refunds_cents,
     (sr.refunds_cents - mp.refunds_cents) AS diff_product_refunds_cents,
     ((si.merchandise_cents - sr.refunds_cents) - md.net_sales_cents) AS diff_daily_net_cents,
-    ((si.merchandise_cents - sr.refunds_cents) - mc.net_sales_cents) AS diff_cohort_net_cents
+    ((si.merchandise_cents - sr.refunds_cents) - mc.net_sales_cents) AS diff_cohort_net_cents,
+    ((si.merchandise_cents - sr.refunds_cents) - mp.net_sales_cents) AS diff_product_net_cents
 FROM stg_paid sp
 CROSS JOIN stg_items si
 CROSS JOIN stg_ref sr
