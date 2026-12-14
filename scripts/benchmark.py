@@ -1,6 +1,7 @@
 """Time three sync cycles in a disposable Compose project. See docs/BENCHMARK.md."""
 
 import csv
+import hashlib
 import json
 import shutil
 import subprocess
@@ -12,6 +13,11 @@ from statistics import median
 from uuid import uuid4
 
 
+SEED_TOTALS = {"seed": 20261213, "order_count": 10000, "refund_row_count": 903, "net_sales_cents": 86270000}
+SNAPSHOT = {
+    "orders.json": "328350f31643548a6a522063a245176d5341dbc3fd34a1c4418925bad2d8f08a",
+    "refunds.csv": "4b69cb4848721db13746d4caa1f3e8e1077f4ef19ef68646e7625414dfdf1aa1",
+}
 EXPECTED = {
     # Orders and refunds fetched, new raw versions, orders and refunds published.
     "full": (10000, 903, 10903, 10000, 903),
@@ -60,7 +66,23 @@ def compose(*args):
     return result.stdout.strip()
 
 
+def verify_seed(source):
+    try:
+        manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+        for key, value in SEED_TOTALS.items():
+            if not isinstance(manifest, dict) or type(manifest.get(key)) is not int or manifest[key] != value:
+                sys.exit(f"Expected {key}={value}. Regenerate the benchmark seed in an empty directory.")
+        for name, expected in SNAPSHOT.items():
+            # Windows text exports use CRLF. Preserve all other bytes.
+            content = (source / name).read_bytes().replace(b"\r\n", b"\n")
+            if hashlib.sha256(content).hexdigest() != expected:
+                sys.exit(f"Wrong SHA-256 for {name}. Regenerate the benchmark seed.")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Cannot read the benchmark seed: {exc}")
+
+
 def trial_rows(trial, source):
+    verify_seed(source)
     database = f"bench_{uuid4().hex[:12]}"
     compose("exec", "-T", "postgres", "createdb", "-U", "hub_admin", database)
     command = ["run", "--rm", "-T", "-v", f"{source}:/app/data:ro", "pipeline", "python", "-c"]
@@ -94,8 +116,7 @@ def trial_rows(trial, source):
 
 
 def main():
-    if not Path("data/manifest.json").is_file():
-        sys.exit("Run from the checkout root after generating the seed data. See docs/BENCHMARK.md.")
+    verify_seed(Path("data"))
     if Path("measurements.csv").exists():
         sys.exit("Move measurements.csv before starting another benchmark.")
     rows = []

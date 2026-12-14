@@ -7,3 +7,5 @@ venv/
 data/
 .env
 *.log
+*.dump
+/measurements.csv

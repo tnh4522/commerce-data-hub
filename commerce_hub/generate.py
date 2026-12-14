@@ -96,7 +96,7 @@ def generate_dataset(
             )
         orders, refunds = _generate_rows(num_orders, seed, start_date)
         (work / "orders.json").write_text(json.dumps(orders, indent=2), encoding="utf-8")
-        manifest = _stage_refunds(work, work / "orders.json", orders, refunds)
+        manifest = _stage_refunds(work, work / "orders.json", orders, refunds, seed=seed)
         published = []
         try:
             for name in DATA_FILES:
@@ -276,9 +276,13 @@ def _read_verified(orders_path: Path, directory: Path) -> tuple[list[dict], list
     return orders, refunds
 
 
-def _stage_refunds(work: Path, orders_path: Path, orders: list[dict], refunds: list[dict]) -> dict:
+def _stage_refunds(work: Path, orders_path: Path, orders: list[dict], refunds: list[dict],
+                   *, seed: int | None = None) -> dict:
     _write_refunds_csv(work / "refunds.csv", refunds)
     manifest = build_manifest(orders, refunds)
+    # Only a pristine export can be reproduced from one seed.
+    if seed is not None:
+        manifest["seed"] = seed
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     _read_verified(orders_path, work)
     return manifest

@@ -1,0 +1,16 @@
+**
+!Dockerfile
+!requirements.txt
+!pyproject.toml
+!commerce_hub/*.py
+!dashboard/*.py
+!dashboard/*.sql
+!sql/*.sql
+!tests/**/*.py
+!tests/ci_databases.sql
+!fixtures/three_orders_orders.json
+!fixtures/three_orders_refunds.csv
+!scenarios/orphan_refund.csv
+!scenarios/over_refund.csv
+!scenarios/version_conflict_orders.json
+!scripts/benchmark.py
