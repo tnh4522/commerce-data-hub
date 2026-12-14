@@ -239,6 +239,38 @@ class DatabaseIntegrationTests(unittest.TestCase):
         ):
             self.assertIn(f"[PASS] {name}", output)
 
+        # An identical 10,001st row used to pass every check after grouping by ID.
+        orders_path = snapshot / "orders.json"
+        original_orders = orders_path.read_bytes()
+        orders = json.loads(original_orders)
+        orders_path.write_text(json.dumps(orders + [orders[0]]), encoding="utf-8")
+        strict = ("--acceptance", "--require-current", "--json")
+        code, output = self._check_cli(*strict, "--record", data_dir=snapshot)
+        report = json.loads(output)
+        self.assertEqual(code, 1, report["snapshot_status"])
+        self.assertEqual(report["snapshot_status"], "DRIFT")
+        self.assertEqual(report["coverage"]["orders.json"], "FAIL")
+        self.assertEqual(report["coverage"]["SQL"], "PASS")
+        self.assertEqual(len(report["checks"]), 14)
+        counts = report["source_counts"]["orders"]
+        self.assertEqual((counts["rows"], counts["distinct_ids"]), (10001, 10000))
+        self.assertEqual((counts["error_code"], counts["order_id"]), ("DUPLICATE_ORDER_ID", "ORD000001"))
+        with psycopg.connect(self.db_url) as conn:
+            audit = conn.execute(
+                """SELECT run_id, scope, passed, snapshot_status, source_counts->'orders'
+                   FROM ops.reconciliation_runs WHERE check_id = %s""", (report["check_id"],)
+            ).fetchone()
+            self.assertEqual(audit, (result.run_id, "snapshot", False, "DRIFT", counts))
+        orders_path.write_bytes(original_orders)
+        code, output = self._check_cli(*strict, data_dir=snapshot)
+        self.assertEqual(code, 0, output[:3000])
+        restored = json.loads(output)
+        self.assertEqual(restored["run_id"], result.run_id)
+        counts = restored["source_counts"]["orders"]
+        self.assertEqual((counts["rows"], counts["distinct_ids"]), (10000, 10000))
+        self.assertEqual(restored["db_totals"]["net_sales_cents"], 86270000)
+        self.assertEqual(restored["snapshot_status"], "CURRENT")
+
         # Each missing file must fail acceptance even if the other two are valid.
         for name in ("manifest.json", "orders.json", "refunds.csv"):
             with self.subTest(missing=name):
@@ -613,6 +645,76 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertEqual((result.orders_fetched, result.refunds_fetched), (0, 0))
             self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 4200)
 
+    def test_snapshot_rejects_duplicate_ids_before_filtering_in_either_order(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        before = self._published_state()
+        first, *others = json.loads(path.read_text(encoding="utf-8"))
+        future = dict(first, order_id=" ORD000001 ", updated_at=NEXT_TIME.isoformat())
+        boundary = dict(first, updated_at=BASE_TIME.isoformat())
+        for original, repeated, reason in (
+            (first, first, "DUPLICATE_ORDER_ID"),
+            (first, future, "DUPLICATE_ORDER_ID"),
+            (boundary, future, "DUPLICATE_ORDER_ID"),
+            (first, dict(first, customer_id="private-marker"), "VERSION_CONFLICT"),
+        ):
+            for pair in ([original, repeated], [repeated, original]):
+                with self.subTest(reason=reason, updated_at=pair[0]["updated_at"]):
+                    path.write_text(json.dumps(pair + others), encoding="utf-8")
+                    code, output = self._check_cli()
+                    self.assertEqual(code, 1)
+                    for detail in ("scope=snapshot", "snapshot=DRIFT", "rows=4", "distinct_ids=3",
+                                   reason, "ORD000001", "[PASS] SQL", "[SKIP] reference totals"):
+                        self.assertIn(detail, output)
+                    self.assertNotIn("private-marker", output)
+        self.assertEqual(self._published_state(), before)
+
+    def test_order_versions_are_allowed_only_in_changes_and_sql_only_skips_files(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        first = json.loads(path.read_text(encoding="utf-8"))[0]
+        older = dict(first, updated_at="2026-09-30T10:01:00Z")
+        path.write_text(json.dumps([first, older, first]), encoding="utf-8")
+        (self.tmp_dir / "refunds.csv").unlink()
+        changes = run_check(self.db_url, data_dir=self.tmp_dir, changes_only=True)
+        self.assertTrue(changes["passed"], changes["reconciliation_errors"])
+        self.assertEqual((changes["scope"], changes["snapshot_status"]), ("changes", "UNKNOWN"))
+        counts = changes["source_counts"]["orders"]
+        self.assertEqual((counts["rows"], counts["distinct_ids"], counts["eligible"]), (3, 1, 3))
+        code, output = self._check_cli("--json")
+        self.assertEqual(code, 1)
+        incomplete = json.loads(output)
+        self.assertEqual(incomplete["scope"], "incomplete")
+        self.assertEqual(incomplete["source_counts"]["orders"]["error_code"], "DUPLICATE_ORDER_ID")
+        self.assertIsNone(incomplete["source_counts"]["refunds"])
+        code, output = self._check_cli("--sql-only", "--json")
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(json.loads(output)["source_counts"]["orders"])
+
+    def test_invalid_snapshot_keys_report_only_safe_diagnostics(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        for content, field, oid in (
+            ("{", "orders.json", None),
+            ("[null]", "orders.json", None),
+            ('[{"order_id": " "}]', "order_id", None),
+            ('[{"order_id":" A ","updated_at":"private-marker"}]', "updated_at", "A"),
+        ):
+            with self.subTest(field=field):
+                path.write_text(content, encoding="utf-8")
+                code, output = self._check_cli("--require-current", "--json")
+                self.assertEqual(code, 1)
+                self.assertNotIn("private-marker", output)
+                report = json.loads(output)
+                error = report["source_counts"]["orders"]
+                self.assertEqual((error["error_code"], error["field"], error["order_id"]),
+                                 ("INVALID_SNAPSHOT", field, oid))
+                self.assertEqual(report["coverage"]["SQL"], "PASS")
+                self.assertEqual(report["coverage"]["refunds.csv"], "PASS")
+
     def test_conflicting_502_row_snapshot_preserves_publication_and_recovers(self) -> None:
         path = self.tmp_dir / "orders.json"
         template = json.loads(path.read_text(encoding="utf-8"))[0]
@@ -635,6 +737,12 @@ class DatabaseIntegrationTests(unittest.TestCase):
             bad = rows.copy()
             bad.insert(index, changed)
             path.write_text(json.dumps(bad), encoding="utf-8")
+            code, output = self._check_cli("--json")
+            self.assertEqual(code, 1)
+            self.assertNotIn("private-marker", output)
+            counts = json.loads(output)["source_counts"]["orders"]
+            self.assertEqual((counts["rows"], counts["distinct_ids"]), (502, 501))
+            self.assertEqual((counts["error_code"], counts["order_id"]), ("VERSION_CONFLICT", "O0500"))
             with _ApiServerContext(path) as api:
                 # Creating the API alone cannot create a sync or move the checkpoint.
                 with psycopg.connect(self.db_url) as conn:

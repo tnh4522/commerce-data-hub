@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -26,6 +27,7 @@ from commerce_hub.core import (
     select_latest_refunds,
 )
 from commerce_hub.history import HistoryIssue, history_issues
+from commerce_hub.orders_contract import SnapshotError, index_snapshot, read_order_rows
 
 # None denotes a skipped comparison. An empty list denotes a completed comparison.
 type Sections = dict[str, list[str] | None]
@@ -68,7 +70,7 @@ def _manifest_errors(
 class Reconciliation:
     sections: Sections
     scope: str
-    sources: dict[str, dict[str, int] | None]
+    sources: dict[str, Mapping[str, int | str | None] | None]
     differences: list[dict[str, str]] = field(default_factory=list)
     history_status: str = "SKIP"
     history_issues: list[HistoryIssue] = field(default_factory=list)
@@ -109,10 +111,12 @@ def _compare_versions(
     errors = []
     seen = set()
     waiting = set(pending)
-    counts = report.sources[name] = {
+    counts = {
+        "rows": eligible_count + len(pending), "distinct_ids": len(expected.keys() | waiting),
         "eligible": eligible_count, "pending": len(pending), "missing": 0,
         "hash_mismatch": 0, "missing_from_source": 0, "unverifiable": 0,
     }
+    report.sources[name] = counts
 
     def difference(key: str, reason: str, action: str) -> None:
         counts[reason] += 1
@@ -265,20 +269,24 @@ def reconcile(
         if db_totals["total_orders"] != 10_000:
             sections["acceptance"] = [f"Expected 10000 published orders, found {db_totals['total_orders']}"]
 
+    orders = refunds = None
+    if "orders.json" in available:
+        source = None
+        try:
+            source = read_order_rows(data_dir / "orders.json")
+            if not changes_only:
+                index_snapshot(source)
+            orders = [normalize_order(order) for order in source]
+        except SnapshotError as exc:
+            sections["orders.json"] = [str(exc)]
+            report.sources["orders"] = exc.source_summary(source)
+        except (OSError, ValueError) as exc:
+            sections["orders.json"] = [str(exc)]
+
     if upper is None:
         if available.intersection(files[:2]):
             sections["reference totals"] = ["No successful publication checkpoint"]
         return report
-
-    orders = refunds = None
-    if "orders.json" in available:
-        try:
-            source = json.loads((data_dir / "orders.json").read_text(encoding="utf-8"))
-            if not isinstance(source, list) or not all(isinstance(order, dict) for order in source):
-                raise ValueError("Expected a JSON array of orders")
-            orders = [normalize_order(order) for order in source]
-        except (OSError, ValueError) as exc:
-            sections["orders.json"] = [str(exc)]
 
     if "refunds.csv" in available:
         try:
