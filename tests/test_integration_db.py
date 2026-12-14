@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +21,8 @@ from unittest.mock import patch
 import psycopg
 from psycopg.rows import dict_row
 
+from commerce_hub.__main__ import main
+from commerce_hub.generate import build_manifest, generate_dataset
 from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.mock_api import create_server
 from commerce_hub.pipeline import PipelineFailureError, init_schema, run_check, run_sync
@@ -81,6 +85,135 @@ class DatabaseIntegrationTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _check_cli(self, *flags: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["check", "--database-url", self.db_url, "--data-dir", str(self.tmp_dir), *flags])
+        return code, output.getvalue()
+
+    def test_acceptance_requires_complete_10000_order_snapshot(self) -> None:
+        manifest = generate_dataset(self.tmp_dir, num_orders=10_000, seed=20261213)
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            result = run_sync(
+                self.db_url, api.base_url, self.tmp_dir,
+                upper_override=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            )
+        self.assertEqual(result.orders_published, 10_000)
+        code, output = self._check_cli("--acceptance")
+        self.assertEqual(code, 0, output[:3000])
+        self.assertIn(f"Published run_id={result.run_id}", output)
+        self.assertNotIn("[SKIP]", output)
+        for name in (
+            "SQL", "manifest.json", "orders.json", "refunds.csv", "reference totals",
+            "mart.daily_sales", "mart.daily_order_cohorts", "mart.product_sales",
+        ):
+            self.assertIn(f"[PASS] {name}", output)
+
+        # Each missing file must fail acceptance even if the other two are valid.
+        for name in ("manifest.json", "orders.json", "refunds.csv"):
+            with self.subTest(missing=name):
+                path = self.tmp_dir / name
+                saved = path.rename(self.tmp_dir / "saved")
+                try:
+                    code, output = self._check_cli("--acceptance")
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"{name}: Required file missing", output)
+                finally:
+                    saved.rename(path)
+
+        del manifest["paid_order_count"]
+        manifest["refund_row_count"] += 1
+        manifest["net_sales_cents"] = None
+        (self.tmp_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, output = self._check_cli("--acceptance")
+        self.assertEqual(code, 1)
+        for field in ("paid_order_count", "refund_row_count", "net_sales_cents"):
+            self.assertIn(f"manifest.json: {field}", output)
+
+        code, output = self._check_cli("--sql-only")
+        self.assertEqual(code, 0, output)
+        self.assertIn("[PASS] SQL", output)
+        self.assertIn("[SKIP] manifest.json", output)
+        self.assertIn("[SKIP] mart.daily_sales", output)
+
+    def test_reconciliation_detects_channel_shift_despite_equal_totals(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        original = run_check(self.db_url)
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("UPDATE stg.orders SET channel = 'marketplace' WHERE order_id = 'ORD000002'")
+        check = run_check(self.db_url, data_dir=self.tmp_dir)
+        self.assertEqual(check["db_totals"], original["db_totals"])
+        self.assertEqual(check["coverage"]["SQL"], "PASS")
+        self.assertEqual(check["coverage"]["reference totals"], "PASS")
+        self.assertFalse(check["passed"])
+        for name in ("mart.daily_sales", "mart.daily_order_cohorts", "mart.product_sales"):
+            self.assertEqual(check["coverage"][name], "FAIL")
+        errors = "\n".join(check["reconciliation_errors"])
+        self.assertIn("('2026-10-01', 'marketplace', 'USD') merchandise_sales_cents expected=2000 db=3000", errors)
+        self.assertIn("('2026-10-01', 'web', 'USD', 'SKU-002') missing database key", errors)
+        self.assertIn("('2026-10-01', 'marketplace', 'USD', 'SKU-002') unexpected database key", errors)
+        self.assertEqual(self._check_cli()[0], 1)
+
+    def test_refund_date_shift_only_changes_the_event_day(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("UPDATE stg.refunds SET refunded_at = '2026-10-01T05:00:00Z'")
+        check = run_check(self.db_url, data_dir=self.tmp_dir)
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["db_totals"]["net_sales_cents"], 4200)
+        self.assertEqual(check["coverage"]["mart.daily_sales"], "FAIL")
+        self.assertEqual(check["coverage"]["mart.daily_order_cohorts"], "PASS")
+        self.assertEqual(check["coverage"]["mart.product_sales"], "PASS")
+        self.assertIn(
+            "mart.daily_sales: ('2026-10-01', 'web', 'USD') refunds_cents expected=0 db=600",
+            check["reconciliation_errors"],
+        )
+
+    def test_cohort_display_rounding_and_duplicate_keys(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        # 2801 cents over two marketplace orders gives a half-cent tie at USD 14.005.
+        orders[1]["channel"] = "marketplace"
+        orders[1]["items"][0]["unit_price_cents"] = 801
+        orders[1]["total_cents"] = 801
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir)["passed"])
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("""
+                ALTER VIEW mart.daily_order_cohorts RENAME TO original_cohorts;
+                CREATE VIEW mart.daily_order_cohorts AS
+                SELECT paid_date_vn, channel, currency, paid_orders, refunded_orders,
+                       merchandise_sales_cents, known_refunds_cents, cohort_net_sales_cents,
+                       trunc(pre_refund_aov_cents) AS pre_refund_aov_cents,
+                       post_refund_aov_cents, refunded_order_rate + 0.0001 AS refunded_order_rate
+                FROM mart.original_cohorts;
+                ALTER VIEW mart.product_sales RENAME TO original_products;
+                CREATE VIEW mart.product_sales AS
+                SELECT * FROM mart.original_products UNION ALL SELECT * FROM mart.original_products
+            """)
+        report = run_check(self.db_url, data_dir=self.tmp_dir)
+        errors = "\n".join(report["reconciliation_errors"])
+        self.assertIn("pre_refund_aov_usd expected=14.01 db=14.00", errors)
+        self.assertIn("refunded_order_rate_pct expected=100.00 db=100.01", errors)
+        self.assertIn("duplicate database key", errors)
+
+    def test_check_rejects_changed_source_versions_even_if_kpis_match(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        orders[0]["customer_id"] = "CUST_CHANGED"
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        report = run_check(self.db_url, data_dir=self.tmp_dir)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["coverage"]["orders.json"], "FAIL")
+        self.assertEqual(report["coverage"]["reference totals"], "PASS")
+        self.assertIn("ORD000001", report["reconciliation_errors"][0])
 
     def _published_state(self) -> tuple:
         with psycopg.connect(self.db_url) as conn:
@@ -213,7 +346,7 @@ class DatabaseIntegrationTests(unittest.TestCase):
                     self.assertEqual(writer.result(timeout=10).status, "success")
 
             before = self._published_state()
-            with patch("commerce_hub.pipeline._read_refunds_csv", side_effect=KeyboardInterrupt):
+            with patch("commerce_hub.pipeline.read_refunds_csv", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             self.assertEqual(self._published_state(), before)
@@ -238,9 +371,17 @@ class DatabaseIntegrationTests(unittest.TestCase):
         refunds = self.tmp_dir / "refunds.csv"
         content = refunds.read_text(encoding="utf-8").replace("2026-10-02T05:05:00Z", "2026-10-05T00:00:00Z")
         refunds.write_text(content, encoding="utf-8")
+        with refunds.open(encoding="utf-8") as fh:
+            manifest = build_manifest(payload, list(csv.DictReader(fh)))
+        (self.tmp_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         with _ApiServerContext(orders) as api:
             first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
             self.assertEqual((first.orders_published, first.refunds_published), (2, 0))
+            report = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertTrue(report["passed"], report["reconciliation_errors"])
+            self.assertEqual(report["window_upper"], BASE_TIME.isoformat())
+            self.assertEqual(report["db_totals"]["net_sales_cents"], 3000)
+            self.assertEqual(report["coverage"]["manifest.json"], "PASS")
             second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
             self.assertEqual((second.orders_published, second.refunds_published), (1, 1))
             self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir)["passed"])
@@ -257,6 +398,8 @@ class DatabaseIntegrationTests(unittest.TestCase):
 
             check1 = run_check(self.db_url, data_dir=self.tmp_dir)
             self.assertTrue(check1["passed"], msg=str(check1))
+            self.assertEqual(check1["coverage"]["manifest.json"], "SKIP")
+            self.assertEqual(check1["coverage"]["mart.daily_sales"], "PASS")
             self.assertEqual(check1["db_totals"]["paid_orders"], 3)
             self.assertEqual(check1["db_totals"]["total_merchandise_cents"], 4800)
             self.assertEqual(check1["db_totals"]["total_succeeded_refund_cents"], 600)
@@ -307,6 +450,16 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.assertTrue(check3["passed"])
             self.assertEqual(check3["db_totals"]["total_succeeded_refund_cents"], 1000)
             self.assertEqual(check3["db_totals"]["net_sales_cents"], 3800)
+            with psycopg.connect(self.db_url) as conn:
+                event = conn.execute(
+                    "SELECT event_net_sales_cents FROM mart.daily_sales WHERE event_date_vn='2026-10-03'"
+                ).fetchone()
+                cohort = conn.execute(
+                    """SELECT known_refunds_cents, cohort_net_sales_cents, post_refund_aov_cents, refunded_order_rate
+                       FROM mart.daily_order_cohorts WHERE paid_date_vn='2026-10-01' AND channel='web'"""
+                ).fetchone()
+                self.assertEqual(event, (-400,))
+                self.assertEqual(cohort, (400, 600, 600, 1))
 
             # 4. Over-refund failure must rollback and preserve checkpoint & staging
             t4 = datetime(2026, 10, 5, 4, 0, 0, tzinfo=timezone.utc)
@@ -332,6 +485,8 @@ class DatabaseIntegrationTests(unittest.TestCase):
 
             # Verify staged data remained at t3 state
             check_after_fail = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertTrue(check_after_fail["passed"])
+            self.assertEqual(check_after_fail["run_id"], res3.run_id)
             self.assertEqual(check_after_fail["db_totals"], check3["db_totals"])
 
         # 5. Version conflict against already-staged order

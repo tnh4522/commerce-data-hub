@@ -50,9 +50,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--data-dir", type=Path, default=_default_data_dir())
     p_sync.add_argument("--refunds-csv", type=Path, default=None)
 
-    p_check = sub.add_parser("check", help="Run 14 SQL quality checks and reconcile against manifest")
+    p_check = sub.add_parser("check", help="Check SQL and reconcile published KPIs against available source files")
     p_check.add_argument("--database-url", default=_default_db_url())
     p_check.add_argument("--data-dir", type=Path, default=_default_data_dir())
+    mode = p_check.add_mutually_exclusive_group()
+    mode.add_argument("--sql-only", action="store_true", help="Run database checks without reading local files")
+    mode.add_argument(
+        "--acceptance", action="store_true", help="Require a complete manifest and both sources for 10,000 orders"
+    )
 
     return parser
 
@@ -100,10 +105,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         from commerce_hub.pipeline import run_check
 
-        report = run_check(args.database_url, data_dir=args.data_dir)
+        report = run_check(
+            args.database_url,
+            data_dir=None if args.sql_only else args.data_dir,
+            acceptance=args.acceptance,
+        )
+        if report["run_id"] is not None:
+            print(f"Published run_id={report['run_id']} upper={report['window_upper']} (exclusive)")
         for c in report["checks"]:
             mark = "PASS" if c["passed"] else "FAIL"
             print(f"[{mark}] {c['check_name']} (failed_count={c['failed_count']})")
+        for name, status in report["coverage"].items():
+            print(f"[{status}] {name}")
         if report["reconciliation_errors"]:
             print("Reconciliation errors:")
             for err in report["reconciliation_errors"]:

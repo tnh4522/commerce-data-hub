@@ -38,9 +38,19 @@ docker compose up -d metabase
 ### 3. Chạy đồng bộ lần đầu và đối soát
 
 ```bash
-docker compose run --rm pipeline python -m commerce_hub sync --full
-docker compose run --rm pipeline python -m commerce_hub check
+docker compose run --rm --build pipeline python -m commerce_hub sync --full
+docker compose run --rm pipeline python -m commerce_hub check --acceptance
 ```
+
+| Lệnh | Phạm vi kiểm tra |
+|---|---|
+| `check --acceptance` | Nghiệm thu 10.000 đơn đã công bố. Cần đủ `orders.json`, `refunds.csv`, `manifest.json` và mọi trường do bộ sinh dữ liệu ghi vào manifest. |
+| `check` | Chạy 14 phép kiểm SQL, đối soát manifest nếu có và đối chiếu các mart khi có cả hai tệp nguồn. Dùng được với fixture ba đơn. |
+| `check --sql-only` | Kiểm tra SQL và đọc tổng số liệu trong PostgreSQL, bỏ qua tệp cục bộ. |
+
+Kết quả ghi `PASS`, `FAIL` hoặc `SKIP` cho từng phần. Lệnh trả mã 1 khi có lỗi. Với `--data-dir`, trỏ tới bản sao đầy đủ của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu ID và hash của từng phiên bản với staging, rồi so số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Khi lệch, xem tên mart, khóa, giá trị kỳ vọng và giá trị trong DB.
+
+Lệnh đọc checkpoint và các báo cáo trong cùng một giao dịch chỉ đọc. Mốc `upper` thuộc `run_id` công bố thành công gần nhất. Chỉ các phiên bản có `updated_at < upper` được tính vào báo cáo. Manifest mô tả toàn bộ tệp nguồn, kể cả các dòng chờ lượt sau. Xem [quy tắc tính KPI](docs/KPI_DEFINITIONS.md).
 
 ### 4. Kiểm tra Idempotency và Late-Arriving Refunds
 
@@ -77,7 +87,7 @@ Chỉ một lượt đồng bộ được giữ khóa ghi từ trước khi kh�
 
 ## Chạy bộ kiểm thử (Unit + Integration DB)
 
-[Workflow GitHub Actions](.github/workflows/tests.yml) chạy hai job độc lập cho mỗi pull request. Job unit dùng Python 3.12. Job tích hợp dựng PostgreSQL 17 mới, kiểm tra đường từ chối reset và chạy toàn bộ vòng đời đồng bộ trên fixture ba đơn. Lỗi kết nối làm job tích hợp thất bại.
+[Workflow GitHub Actions](.github/workflows/tests.yml) chạy hai job độc lập cho mỗi pull request. Job unit dùng Python 3.12. Job tích hợp dựng PostgreSQL 17 mới, kiểm tra đường từ chối reset, chạy toàn bộ vòng đời đồng bộ trên fixture ba đơn và nghiệm thu 10.000 đơn. Lỗi kết nối làm job tích hợp thất bại.
 
 **Database dành cho test.** Bài lifecycle đọc `current_database()` ngay trên kết nối sắp reset. Nếu tên chính xác là `commerce_test`, bài test xóa bốn schema `mart`, `stg`, `raw`, `ops` rồi dựng lại chúng. Hãy dùng một `commerce_test` dành riêng cho kiểm thử. Trong CI, tài khoản `commerce_ci` có quyền tạo schema trong `commerce_test` và chỉ được đọc bảng đánh dấu trong database thử thứ hai, `commerce_reset_probe`.
 
