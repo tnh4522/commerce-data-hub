@@ -252,3 +252,14 @@ Both business pages share the **Channel** filter (`all`, `web`, `marketplace`). 
 - [Project Completion Plan and Acceptance Criteria](docs/COMPLETION_PLAN.md)
 - Detailed KPI definitions: [KPI_DEFINITIONS.md](docs/KPI_DEFINITIONS.md)
 - Case study: [CASE_STUDY_EN.md](docs/CASE_STUDY_EN.md)
+- Benchmark results and reproduction: [BENCHMARK.md](docs/BENCHMARK.md)
+
+### Demo & Benchmark Assets (`docs/demo/`)
+
+- [Milestone 20 Demo Video (53s MP4)](docs/demo/commerce-data-hub.mp4)
+- [Sales Overview Screenshot](docs/demo/sales-overview.png) — 8,509 paid orders and USD 862,501.50 net sales after five late refunds
+- [Orders & Products Screenshot](docs/demo/orders-products.png) — pre/post-refund AOV, refunded-order rate, and sales by SKU
+- [Data Operations (Failure) Screenshot](docs/demo/data-operations.png) — run 4 failed with quarantined row while run 3 remains published
+- [Data Operations (Recovered) Screenshot](docs/demo/recovered.png) — run 5 published with failed run 4 preserved in history
+- [Benchmark Baseline Measurements (CSV)](docs/demo/baseline.csv)
+- [Benchmark Demo Measurements (CSV)](docs/demo/measurements.csv)
