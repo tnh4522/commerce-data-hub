@@ -19,7 +19,7 @@ Lưu SHA, kết quả đối chiếu và thời gian in ra. Lệnh trả mã kh�
 
 ## Kiểm tra ở đích trước khi mở ghi
 
-- Dự án mang hậu tố `restore` dùng mạng và volume mới, không mở cổng ra máy chủ. Gắn bản sao các tệp nguồn ở chế độ chỉ đọc. Khởi động hai dịch vụ PostgreSQL 17 trước. PostgreSQL khởi tạo hai chủ sở hữu `hub_admin`, `metabase` và role `hub_reader` với mật khẩu khớp cấu hình kết nối đã lưu. Bản dump từng DB không chứa các role cấp cluster.
+- Dự án mang hậu tố `restore` dùng mạng và volume mới, không mở cổng ra máy chủ. Gắn bản sao các tệp nguồn ở chế độ chỉ đọc. Khởi động hai dịch vụ PostgreSQL 17 trước. PostgreSQL khởi tạo hai chủ sở hữu `hub_admin`, `metabase` cùng `hub_reader` với mật khẩu khớp cấu hình kết nối đã lưu. Từ mốc 20 còn cần tạo nhóm `hub_checker NOLOGIN` trước khi phục hồi quyền. Bản dump từng DB không chứa các role cấp cluster.
 - Chạy `pg_restore --exit-on-error --single-transaction` vào từng database trống. Giữ nguyên chủ sở hữu và quyền đọc. Đối chiếu toàn bộ kết quả SQL với điểm chốt. Chạy `check --acceptance --require-current --json` trên bộ nguồn đã khôi phục, kiểm tra mã thoát, mã công bố và số tiền. Không chạy `sync` hay `check --record`.
 - Bật Metabase với DB ứng dụng vừa khôi phục. Dùng phiên API mới để đọc dashboard theo ID cũ, so sánh ID tab, thẻ và vị trí thẻ, truy vấn cả 14 thẻ với `ignore_cache=true` qua `hub_reader`. Kiểm tra ba báo cáo, 14 kết quả SQL, trạng thái snapshot và lịch sử lỗi. Không tạo lại tài khoản, kết nối, bộ sưu tập hay dashboard. So khớp kết quả SQL lần nữa sau khi đọc.
 
@@ -35,7 +35,22 @@ docker compose -p 'hubdemo…restore' -f docker-compose.yml -f scripts/benchmark
 
 Với bản sao vận hành, lưu riêng checksum và thông tin khôi phục role, khóa mã hóa và cấu hình kết nối trong kho được bảo vệ. Giới hạn truy cập bản dump vì DB ứng dụng chứa thông tin kết nối. Không đưa dump, biến môi trường, token, bản ghi nguồn hoặc log đầy đủ lên GitHub.
 
-## Kết quả ngày 15/12/2026
+## Mốc 20 ngày 15/12/2026
+
+Đã chạy `scripts/demo.ps1 -Recovery` trên bản xuất sạch [9d8a561](https://github.com/tnh4522/commerce-data-hub/commit/9d8a5618a7dfa39098aef2953421ab1b989731d2) với PostgreSQL 17 và Metabase v0.65.9.4. Cùng mã nguồn được dùng cho [phép đo đồng bộ và đối soát](BENCHMARK.md). Thời điểm trong bảng dùng UTC.
+
+| Bằng chứng | Kết quả |
+|---|---|
+| Lượt 1 và 2 | 86.270.000 cent, lượt 2 đọc 903 khoản hoàn, `new_raw=0` |
+| Lượt 3 và 4 | 86.250.150 cent, lượt 4 bị từ chối với `VALIDATION_ERROR`, giữ lượt 3 tại `2026-12-15T09:00:14Z` |
+| Lượt 5 sau phục hồi | `2026-12-15T09:00:36Z`, 10.909 raw, 1 cách ly, 6 lần kiểm đã ghi |
+| 10.908 phiên bản được chấp nhận | `1efd39e0fa57bbae18ef6aa29be4ec288c957c5903d183e335ee350ddacbffa5` |
+| 16.841 chủ dòng | `7c0d0b6a2a5f89516adfce135d3f428d3224d61734e1d90bb3e8614e27809998` |
+| Dashboard 1 | 3 tab, 14 thẻ và vị trí thẻ giữ nguyên ID. Cả ba báo cáo chênh 0 cent. Lịch sử còn lượt 4, lượt 5 đạt 14/14 kiểm định. |
+
+Sao lưu mất **2,072 giây**, phục hồi mất **76,068 giây** trong một lần thử trên máy đã có image. Bản phụ hỏng bị từ chối trước khi ghi. Dashboard được kiểm tra sau khi khởi động lại và trên DB phục hồi trước khi chạy lại provision. [Kiểm thử trực tiếp](../tests/reader_access.py) xác nhận tài khoản BI chỉ đọc được năm view, chạy được sáu truy vấn, không đọc được mã khách, raw, nội dung cách ly hoặc thông báo lỗi gốc và không ghi được dữ liệu. DB và tệp nguồn ban đầu vẫn khớp điểm chốt sau khi dọn đích.
+
+## Mốc 15 ngày 15/12/2026
 
 Đã chạy từ checkout sạch [4de155a](https://github.com/tnh4522/commerce-data-hub/commit/4de155aa799ba56bb0e06e191a0e22238ae762b9). Cùng mã này qua 35 unit test, 39 bài tích hợp gồm kiểm tra reset và [9 lượt benchmark](BENCHMARK.md). Bài Metabase chạy riêng với `-Recovery`. Lượt 4 giữ nguyên checkpoint của lượt 3 tại `2026-12-14T17:23:22Z`. Mốc thời gian trong bảng dùng UTC.
 

@@ -60,7 +60,7 @@ ORDER BY check_id DESC LIMIT 10;
 2. Đối chiếu với lượt thành công và [bộ sao lưu đã xác minh](RECOVERY.md). Phục hồi trên DB riêng, kiểm lại view và chạy `check --require-current --json` với bộ nguồn đúng thời điểm sao lưu. Nếu còn lỗi, giữ dừng ghi.
 3. Sau khi xác nhận điểm công bố, đối chiếu nguồn mới, đọc bù bằng `sync --full` nếu cần và chạy lại `check --require-current --record --json`. Kiểm tra cả KPI và ID trên dashboard trước khi mở lại lịch. Trong fixture, bản sửa tăng 100 cent phải đưa doanh số từ 4.200 lên 4.300 cent đúng một lần. Lượt kế tiếp có `new_raw=0`.
 
-**Nâng cấp và hoàn tác.** Sao lưu trước. Trên DB đã có migration 004 và 005, có thể áp dụng riêng `sql/006_publication_guard.sql` bằng chủ schema trong giao dịch để kiểm tra trước khi đồng bộ. Script tạo lại view và quyền đọc, không sửa dữ liệu. Lệnh `sync` cũng cài view khi khởi tạo schema. Cập nhật thẻ Metabase bằng image cùng phiên bản. Khi cần quay lại, giữ dừng ghi trên DB nghi ngờ, khôi phục image và định nghĩa thẻ trước mốc 17. Có thể giữ view bổ sung. Chỉ chạy lại sau khi xác minh checkpoint độc lập.
+**Nâng cấp và hoàn tác.** Sao lưu trước. Trên DB đã có migration 004 và 005, có thể áp dụng riêng `sql/006_publication_guard.sql` bằng chủ schema trong giao dịch để kiểm tra trước khi đồng bộ. Script tạo lại view, không sửa dữ liệu. Với mốc 20, quyền đọc được cấp riêng qua [SQL 007](METABASE_HANDOFF.md#chuyển-quyền-bi). Lệnh `sync` cũng cài view khi khởi tạo schema. Cập nhật thẻ Metabase bằng image cùng phiên bản. Khi cần quay lại, giữ dừng ghi trên DB nghi ngờ, khôi phục image và định nghĩa thẻ trước mốc 17. Có thể giữ view bổ sung. Chỉ chạy lại sau khi xác minh checkpoint độc lập.
 
 ### Chi tiết staging
 
@@ -84,7 +84,7 @@ Ví dụ với ba đơn mẫu, đổi giá và giảm giá của `ITM0000001` t�
 |---|---|
 | `PASS` | Các khóa đủ điều kiện đã được kiểm, có đủ bằng chứng hiện hành trong phạm vi kiểm tra. Với tệp thay đổi hoặc thiếu nguồn, trạng thái toàn nguồn vẫn là `UNKNOWN`. |
 | `FAIL` | Có xung đột phiên bản, chủ dòng hoặc lỗi bằng chứng công bố. Lệnh trả mã 1. Tra `source`, `id`, `updated_at`, `published_run_id` trong `history_issues`. Khi đổi chủ dòng, xem thêm `owner_id` và `claimant_id`. |
-| `UNKNOWN` | Không thể kiểm đủ. Xem `history_note`, lỗi đọc tệp hoặc `UNVERIFIED_LEGACY` cho khóa cũ chưa có bằng chứng công bố. Tài khoản `hub_reader` vẫn đọc được KPI mà không được cấp quyền vào raw. |
+| `UNKNOWN` | Không thể kiểm đủ. Xem `history_note`, lỗi đọc tệp hoặc `UNVERIFIED_LEGACY` cho khóa cũ chưa có bằng chứng công bố. Tài khoản đối soát còn quyền đọc staging nhưng thiếu quyền raw vẫn kiểm được KPI. `hub_reader` chỉ đọc báo cáo tổng hợp và không chạy được `check`. |
 | `SKIP` | Chỉ chạy SQL, chưa có checkpoint hoặc không có tệp nguồn. |
 
 `--acceptance` yêu cầu lịch sử `PASS` và vẫn cho phép `PENDING` nếu các phần khác đạt. Khi gặp bản cũ sai hash, đối chiếu với bản đã công bố và yêu cầu bản sửa có thời điểm mới hơn. Không ghi đè lịch sử.
@@ -165,7 +165,7 @@ docker compose run --rm -T pipeline python -m commerce_hub check --json
 
 [Migration 005](../sql/005_reconciliation.sql) tự chạy khi `sync` khởi tạo schema. Hãy sao lưu trước khi nâng cấp. Bộ đếm lịch sử chưa thu thập giữ giá trị NULL. Khi đồng bộ, CSV được đọc toàn bộ nên biết `refunds_pending`. API chỉ trả đơn trong cửa sổ nên cần snapshot để đếm đơn đang chờ.
 
-Dùng `check --record --json` với tài khoản pipeline để lưu tóm tắt cả lần đạt và lần lỗi đối soát. Cờ này thêm một giao dịch ghi riêng sau phần đọc. Mỗi bản ghi gắn với chính lượt và mốc đã kiểm, kể cả khi có lượt mới công bố cùng mốc chốt. Trường `coverage` lưu kết quả lịch sử và điều kiện `require_current` nếu có. Các lần kiểm cũ có thể thiếu hai khóa này. Khi snapshot vi phạm quy tắc khóa, `source_counts.orders` lưu một mã lỗi, trường và ID liên quan nếu xác định được. Bản ghi cũ có thể thiếu các trường mới. Danh sách `differences` và `history_issues` chỉ có trong báo cáo trả về. Nếu gặp `RECORD_ERROR`, lệnh trả mã 1 và không xác nhận `check_id`. Hãy tra lượt và thời điểm đã kiểm trước khi thử ghi lại. Tài khoản `hub_reader` dùng lệnh mặc định hoặc truy vấn sau.
+Dùng `check --record --json` với tài khoản pipeline để lưu tóm tắt cả lần đạt và lần lỗi đối soát. Cờ này thêm một giao dịch ghi riêng sau phần đọc. Mỗi bản ghi gắn với chính lượt và mốc đã kiểm, kể cả khi có lượt mới công bố cùng mốc chốt. Trường `coverage` lưu kết quả lịch sử và điều kiện `require_current` nếu có. Các lần kiểm cũ có thể thiếu hai khóa này. Khi snapshot vi phạm quy tắc khóa, `source_counts.orders` lưu một mã lỗi, trường và ID liên quan nếu xác định được. Bản ghi cũ có thể thiếu các trường mới. Danh sách `differences` và `history_issues` chỉ có trong báo cáo trả về. Nếu gặp `RECORD_ERROR`, lệnh trả mã 1 và không xác nhận `check_id`. Hãy tra lượt và thời điểm đã kiểm trước khi thử ghi lại. Với `hub_reader`, dùng `SELECT * FROM mart.bi_operations ORDER BY run_id DESC`. Truy vấn chi tiết dưới đây dành cho chủ pipeline.
 
 ```sql
 SELECT r.run_id, r.window_upper, r.orders_published, r.refunds_published,
