@@ -17,7 +17,7 @@ docker compose run --rm -T pipeline python -m commerce_hub check --require-curre
 
 | checkpoint_status | snapshot_status | Diễn giải và xử lý |
 |---|---|---|
-| PASS | CURRENT | Phiên bản đủ điều kiện, tổng tiền và các mart khớp. Không có dòng chờ trong snapshot cung cấp. |
+| PASS | CURRENT | Phiên bản đủ điều kiện, chi tiết staging, bằng chứng công bố, tổng tiền và các mart đều khớp. Không có dòng chờ trong snapshot cung cấp. |
 | PASS | PENDING | Đúng tại checkpoint. Chạy lại `sync` khi mốc chốt vượt các thời điểm đang chờ. |
 | FAIL | DRIFT | Xem `differences`, `failed_checks` và `reconciliation_errors` trước khi đọc bù. |
 | FAIL | UNKNOWN | Khi có `publication_issue`, dừng ghi và xác minh điểm công bố theo hướng dẫn bên dưới. |
@@ -62,18 +62,54 @@ ORDER BY check_id DESC LIMIT 10;
 
 **Nâng cấp và hoàn tác.** Sao lưu trước. Trên DB đã có migration 004 và 005, có thể áp dụng riêng `sql/006_publication_guard.sql` bằng chủ schema trong giao dịch để kiểm tra trước khi đồng bộ. Script tạo lại view và quyền đọc, không sửa dữ liệu. Lệnh `sync` cũng cài view khi khởi tạo schema. Cập nhật thẻ Metabase bằng image cùng phiên bản. Khi cần quay lại, giữ dừng ghi trên DB nghi ngờ, khôi phục image và định nghĩa thẻ trước mốc 17. Có thể giữ view bổ sung. Chỉ chạy lại sau khi xác minh checkpoint độc lập.
 
+### Chi tiết staging
+
+Khi có nguồn, `check` so từng trường đã chuẩn hóa với phiên bản đủ điều kiện mới nhất theo ID. `coverage` tách kết quả từng bảng khỏi tổng tham chiếu và các mart.
+
+| Bảng | Trường được kiểm ngoài khóa và hash phiên bản |
+|---|---|
+| `stg.orders` | Khách, kênh, trạng thái, giờ tạo, thanh toán, cập nhật, tiền tệ, phí giao hàng, thuế và tổng tiền |
+| `stg.order_items` | Đơn chứa dòng, SKU, tên sản phẩm, số lượng, đơn giá và giảm giá |
+| `stg.refunds` | Đơn, dòng, tiền tệ, trạng thái, số tiền, giờ hoàn và cập nhật, kể cả khoản hoàn chưa thành công |
+
+`detail_counts` đếm từng trường sai hoặc từng hàng thiếu, thừa trong phạm vi so sánh. Mỗi bảng có tối đa 10 ví dụ trong `reconciliation_errors`, chỉ ghi ID và tên trường hoặc loại lỗi. Bảng bỏ qua sẽ vắng mặt trong `detail_counts`. Các chênh lệch KPI vẫn có số đo riêng.
+
+Ví dụ với ba đơn mẫu, đổi giá và giảm giá của `ITM0000001` từ 1.000 và 200 thành 1.100 và 400 cent vẫn cho 1.800 cent tiền hàng. Dù 14 kiểm định SQL đều đạt và doanh số là 4.200 cent, `stg.order_items` báo hai trường sai, checkpoint `FAIL` và snapshot `DRIFT`.
+
 ### Lịch sử công bố
 
 `sync` và `check` cùng đối chiếu loại nguồn, ID, thời điểm UTC, hash và chủ dòng hàng trên **tất cả** các bản đủ điều kiện trước khi chọn bản mới nhất. Chỉ bản đã công bố giữ chỗ. Bản từng bị từ chối hay đang chờ có thể được sửa và gửi lại. Xem [quy tắc lịch sử](ACCEPTED_HISTORY.md).
 
 | `history_status` | Ý nghĩa trong phạm vi nguồn đã cung cấp |
 |---|---|
-| `PASS` | Các khóa đủ điều kiện đã được kiểm và không có xung đột đã biết. Với tệp thay đổi hoặc thiếu nguồn, trạng thái toàn nguồn vẫn là `UNKNOWN`. |
-| `FAIL` | `VERSION_CONFLICT` hoặc `ITEM_OWNER_CONFLICT`. Lệnh trả mã 1. Tra `source`, `id`, `updated_at`, `published_run_id` trong `history_issues`. Khi đổi chủ dòng, xem thêm `owner_id` và `claimant_id`. |
+| `PASS` | Các khóa đủ điều kiện đã được kiểm, có đủ bằng chứng hiện hành trong phạm vi kiểm tra. Với tệp thay đổi hoặc thiếu nguồn, trạng thái toàn nguồn vẫn là `UNKNOWN`. |
+| `FAIL` | Có xung đột phiên bản, chủ dòng hoặc lỗi bằng chứng công bố. Lệnh trả mã 1. Tra `source`, `id`, `updated_at`, `published_run_id` trong `history_issues`. Khi đổi chủ dòng, xem thêm `owner_id` và `claimant_id`. |
 | `UNKNOWN` | Không thể kiểm đủ. Xem `history_note`, lỗi đọc tệp hoặc `UNVERIFIED_LEGACY` cho khóa cũ chưa có bằng chứng công bố. Tài khoản `hub_reader` vẫn đọc được KPI mà không được cấp quyền vào raw. |
 | `SKIP` | Chỉ chạy SQL, chưa có checkpoint hoặc không có tệp nguồn. |
 
 `--acceptance` yêu cầu lịch sử `PASS` và vẫn cho phép `PENDING` nếu các phần khác đạt. Khi gặp bản cũ sai hash, đối chiếu với bản đã công bố và yêu cầu bản sửa có thời điểm mới hơn. Không ghi đè lịch sử.
+
+Sau khi view 006 xác nhận phiên bản được chấp nhận và lượt công bố, hai truy vấn theo lô kiểm tra bằng chứng từ staging. Khi kiểm toàn nguồn, truy vấn xét các bản hiện hành trong DB. Với tệp thay đổi hoặc thiếu nguồn, phần này chỉ xét ID đủ điều kiện được cung cấp. Bản chờ chưa công bố chưa cần có lịch sử. `history_issue_count` đếm các vấn đề tìm thấy, `history_issues` giữ tối đa 10 ví dụ.
+
+| Dấu hiệu | Ý nghĩa |
+|---|---|
+| `MISSING_VERSION` hoặc `STAGING_*` | View 006 bác phiên bản hiện hành. Khi kiểm cùng tệp nguồn, lịch sử cũng báo `FAIL`. Không dùng cutoff này để kết luận về snapshot. |
+| `MISSING_RAW`, `RAW_AFTER_PUBLICATION`, `RAW_PAYLOAD_MISMATCH` | Thiếu raw, quan sát đầu sau lượt công bố hoặc hash tính lại từ payload khác hash đã công bố. ID cũ được cắt khoảng trắng như migration 004. Quan sát đầu có thể thuộc lượt lỗi hay lượt đã hoãn khoản hoàn. |
+| `MISSING_ITEM_OWNER`, `ITEM_OWNER_MISMATCH`, `ITEM_OWNER_RUN_MISMATCH`, `ITEM_RUN_MISMATCH` | Dòng hiện hành cần đúng chủ, lượt ghi nhận chủ phải từng công bố đơn, lượt ghi dòng phải khớp lượt ghi đơn. Chủ cũ vẫn được giữ khi dòng đã bị thay thế. |
+| `UNVERIFIED_LEGACY` | Quan sát cũ chưa có bằng chứng công bố hoặc thiếu raw cho lượt bắt đầu trước khi áp dụng migration 004. Giữ `UNKNOWN` nếu không có lỗi khác. |
+
+Nếu thiếu bằng chứng, dừng ghi, lưu báo cáo JSON và đối chiếu bản sao đã kiểm chứng trên DB riêng. Không tạo lại lịch sử từ raw quan sát. Kiểm tra này không thể khôi phục mọi phiên bản đã biến mất khỏi cả nguồn và DB. Có thể hoàn tác mốc 18 bằng image trước, giữ nguyên schema và quyền. Chỉ mở lại lịch sau khi xác minh dữ liệu.
+
+### Đo riêng bước đối soát
+
+Đo trên Docker riêng với PostgreSQL 17 và Python 3.12. Sau một lần nạp đủ, dùng `time.perf_counter()` quanh ba lần gọi liên tiếp `run_check(..., require_current=True)`, không ghi audit, không xóa cache. Đếm lời gọi `psycopg.Cursor.execute` trong hàm, gồm cả `SET`, loại trừ lệnh quản lý giao dịch nội bộ của driver. Thời gian gồm kết nối, đọc tệp, đối soát và tính KPI. Không tính sinh dữ liệu, đồng bộ hay khởi động container.
+
+| Nguồn | Số lần gọi SQL mỗi lượt | Thời gian ba lượt (giây) | Trung vị (giây) | Doanh số (cent) |
+|---|---:|---|---:|---:|
+| Ba đơn mẫu, chốt 05/10/2026 00:00 UTC | 17 | 0,050 · 0,043 · 0,039 | 0,043 | 4.200 |
+| 10.000 đơn, seed 20261213, chốt 14/12/2026 00:00 UTC, thêm `acceptance=True` | 17 | 2,348 · 2,175 · 1,906 | 2,175 | 86.270.000 |
+
+Cả sáu lượt đều đạt `CURRENT`, mỗi bảng có 0 sai lệch. Số truy vấn giữ nguyên ở hai kích thước. Lượng dữ liệu đọc và chi phí tính lại hash vẫn tăng theo số bản hiện hành.
 
 ### Chọn đúng phạm vi
 

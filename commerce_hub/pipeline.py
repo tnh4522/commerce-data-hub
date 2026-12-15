@@ -29,7 +29,7 @@ from commerce_hub.core import (
     select_latest_refunds,
     validate_refunds_against_orders,
 )
-from commerce_hub.history import check_history, record_publication
+from commerce_hub.history import HistoryIssue, check_history, record_publication
 from commerce_hub.http_client import OrdersApiClient
 from commerce_hub.orders_contract import InvalidOrderTimestamp, SnapshotError
 from commerce_hub.quality import QUALITY_CHECKS_V1, QualityContractError, read_quality_checks
@@ -696,6 +696,13 @@ def run_check(
         coverage["publication"] = "FAIL"
         reconciliation_errors.insert(0, _publication_error(guard_issue))
         checkpoint_status = "FAIL"
+        if data_dir is not None and guard_issue.get("source_type"):
+            # The guard already proved the staged version invalid. There is
+            # no trusted cutoff for the remaining source comparisons.
+            result.add_history_issue(HistoryIssue(
+                guard_issue["code"], guard_issue["source_type"], guard_issue["source_id"],
+                guard_issue["updated_at"], guard_issue["published_run_id"],
+            ))
     elif upper is not None:
         coverage["publication"] = "PASS"
     if result.scope == "snapshot" and upper is not None:
@@ -732,6 +739,8 @@ def run_check(
         "snapshot_status": snapshot_status,
         "history_status": result.history_status,
         "history_issues": [asdict(issue) for issue in result.history_issues],
+        "history_issue_count": result.history_issue_count,
+        "detail_counts": result.detail_counts,
         "history_note": result.history_note,
         "source_counts": result.sources,
         "differences": result.differences,
