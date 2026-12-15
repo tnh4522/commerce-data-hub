@@ -115,6 +115,15 @@ class HttpClientTests(unittest.TestCase):
                 with self.assertRaisesRegex(ApiContractError, code):
                     client.fetch_orders(lower=LOWER, upper=UPPER)
 
+    def test_version_conflict_takes_precedence_over_duplicate_id(self) -> None:
+        original = {"order_id": "A", "updated_at": "2026-10-01T00:00:00Z"}
+        other_version = dict(original, updated_at="2026-10-02T00:00:00Z")
+        conflict = dict(original, order_id=" A ", updated_at="2026-10-01T07:00:00+07:00")
+        for rows in ([other_version, original, conflict], [conflict, other_version, original]):
+            with _serve_snapshot(json.dumps(rows)) as url:
+                with self.assertRaisesRegex(ApiContractError, "VERSION_CONFLICT"):
+                    OrdersApiClient(url).fetch_orders(lower=LOWER, upper=UPPER)
+
     def _pages(self, *pages):
         responses = iter(pages)
         client = OrdersApiClient("http://example.invalid", opener=lambda *a, **kw: _FakeResponse(next(responses)))

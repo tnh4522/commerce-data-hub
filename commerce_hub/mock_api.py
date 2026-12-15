@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from commerce_hub.core import canonical_payload_hash, parse_utc_timestamp
-from commerce_hub.orders_contract import ApiContractError, InvalidOrderTimestamp, SnapshotError, order_key
+from commerce_hub.core import parse_utc_timestamp
+from commerce_hub.orders_contract import ApiContractError, SnapshotError, index_snapshot, order_key, read_order_rows
 
 
 def _parse_iso(value: str) -> datetime:
@@ -37,37 +37,12 @@ class OrdersSnapshotStore:
     """Immutable in-memory snapshot of orders sorted by (updated_at, order_id)."""
 
     def __init__(self, orders: list[dict[str, Any]]) -> None:
-        indexed: list[tuple[datetime, str, dict[str, Any]]] = []
-        if not isinstance(orders, list):
-            raise SnapshotError("INVALID_SNAPSHOT")
-        # A repeated key can disappear behind a keyset cursor. Validate the
-        # entire snapshot, including rows outside the current request window.
-        seen: dict[str, tuple[datetime, dict[str, Any]]] = {}
-        for order in orders:
-            try:
-                dt, oid = order_key(order)
-            except InvalidOrderTimestamp as exc:
-                raise SnapshotError("INVALID_SNAPSHOT", exc.order_id, "updated_at") from exc
-            except ApiContractError as exc:
-                field = "order_id" if isinstance(order, dict) else "orders.json"
-                raise SnapshotError("INVALID_SNAPSHOT", field=field) from exc
-            if oid in seen:
-                previous_dt, previous = seen[oid]
-                if dt == previous_dt and canonical_payload_hash(order) != canonical_payload_hash(previous):
-                    raise SnapshotError("VERSION_CONFLICT", oid, "updated_at")
-                raise SnapshotError("DUPLICATE_ORDER_ID", oid, "order_id")
-            seen[oid] = dt, order
-            indexed.append((dt, oid, order))
-        indexed.sort(key=lambda item: (item[0], item[1]))
-        self._items = indexed
+        indexed = index_snapshot(orders)
+        self._items = [(stamp, oid, indexed[stamp, oid]) for stamp, oid in sorted(indexed)]
 
     @classmethod
     def from_file(cls, path: Path) -> "OrdersSnapshotStore":
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            raise SnapshotError("INVALID_SNAPSHOT") from exc
-        return cls(data)
+        return cls(read_order_rows(path))
 
     @property
     def count(self) -> int:

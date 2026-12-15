@@ -150,7 +150,10 @@ def main(argv: list[str] | None = None) -> int:
             if issue["code"] == "UNVERIFIED_LEGACY":
                 print(f"Unverified legacy {issue['source']} {issue['id']} at {issue['updated_at']}")
         for name, counts in report["source_counts"].items():
-            details = " ".join(f"{key}={value}" for key, value in counts.items()) if counts else "unknown"
+            # The error section already prints the code, field and escaped order ID.
+            details = " ".join(
+                f"{key}={value}" for key, value in (counts or {}).items() if isinstance(value, int)
+            ) or "unknown"
             print(f"{name}: {details}")
         if report["snapshot_status"] == "PENDING":
             print("Run sync once the cutoff exceeds the pending timestamps, then repeat check.")
