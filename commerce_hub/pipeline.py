@@ -18,6 +18,7 @@ from commerce_hub.core import (
     NormalizedOrder,
     NormalizedOrderItem,
     NormalizedRefund,
+    PendingRefundMove,
     ValidationError,
     VersionConflictError,
     canonical_payload_hash,
@@ -27,6 +28,7 @@ from commerce_hub.core import (
     read_refunds_csv,
     select_latest_orders,
     select_latest_refunds,
+    validate_pending_refund_moves,
     validate_refunds_against_orders,
 )
 from commerce_hub.history import HistoryIssue, check_history, record_publication
@@ -115,6 +117,7 @@ def _record_quarantine_and_fail(
     error_message: str,
     raw_payload: dict[str, Any] | None = None,
     quality_rows: list[dict[str, Any]] | None = None,
+    refunds_pending: int | None = None,
 ) -> None:
     conn.rollback()
     with conn.cursor() as cur:
@@ -145,12 +148,12 @@ def _record_quarantine_and_fail(
             """
             UPDATE ops.pipeline_runs
             SET status = 'failed',
-                orders_published = 0, refunds_published = 0,
+                orders_published = 0, refunds_published = 0, refunds_pending = %s,
                 finished_at = NOW(),
                 error_message = %s
             WHERE run_id = %s
             """,
-            (error_message, run_id),
+            (refunds_pending, error_message, run_id),
         )
     conn.commit()
 
@@ -347,6 +350,7 @@ def run_sync(
 
         stage = "window"
         quality_rows = None
+        refunds_pending = None
         try:
             if checkpoint_dt is not None and upper < checkpoint_dt:
                 raise ValueError(
@@ -389,17 +393,19 @@ def run_sync(
             norm_orders = [normalize_order(o) for o in raw_orders]
             norm_refunds = [normalize_refund(r) for r in raw_refunds]
             eligible_refunds = [r for r in norm_refunds if r.updated_at < upper]
-            refunds_pending = len(norm_refunds) - len(eligible_refunds)
+            pending_refunds = [r for r in norm_refunds if r.updated_at >= upper]
+            refunds_pending = len(pending_refunds)
             check_history(conn, norm_orders, eligible_refunds)
             existing_orders, existing_refunds = _load_existing_staging_state(conn)
             merged_orders = select_latest_orders([*existing_orders.values(), *norm_orders])
             merged_refunds = select_latest_refunds([*existing_refunds.values(), *eligible_refunds])
-            validate_refunds_against_orders(merged_orders, merged_refunds)
 
             orders_to_publish = [
                 order for key, order in merged_orders.items()
                 if key not in existing_orders or order.updated_at > existing_orders[key].updated_at
             ]
+            validate_pending_refund_moves(orders_to_publish, merged_refunds, pending_refunds)
+            validate_refunds_against_orders(merged_orders, merged_refunds)
             refunds_to_publish = [
                 refund for key, refund in merged_refunds.items()
                 if key not in existing_refunds or refund.updated_at > existing_refunds[key].updated_at
@@ -583,7 +589,12 @@ def run_sync(
             error_code = f"{stage.upper()}_ERROR"
             failed_results = None
             if isinstance(exc, ValidationError):
-                error_code = "VERSION_CONFLICT" if isinstance(exc, VersionConflictError) else "VALIDATION_ERROR"
+                if isinstance(exc, PendingRefundMove):
+                    error_code = "PENDING_REFUND_MOVE"
+                elif isinstance(exc, VersionConflictError):
+                    error_code = "VERSION_CONFLICT"
+                else:
+                    error_code = "VALIDATION_ERROR"
                 source_type = exc.entity_type or source_type
                 source_id = exc.entity_id or source_id
             elif isinstance(exc, InvalidOrderTimestamp):
@@ -609,6 +620,7 @@ def run_sync(
                     error_code=error_code,
                     error_message=message,
                     quality_rows=failed_results,
+                    refunds_pending=refunds_pending,
                 )
             raise PipelineFailureError(message) from exc
 
