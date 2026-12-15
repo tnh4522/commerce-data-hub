@@ -14,6 +14,7 @@ import psycopg
 from commerce_hub.pipeline import run_sync
 from dashboard.provision import API, NAME, SOURCE, TABS, Metabase, cards, provision
 from tests.test_integration_db import _ApiServerContext
+from tests.reader_access import verify_reader
 
 EMAIL = "demo@example.com"
 LATEST = "Latest sync and current publication"
@@ -98,7 +99,7 @@ def query(client, board, title, channel="all", start="2026-09-01", end="2026-11-
         {"parameters": parameters, "ignore_cache": True},
     )
     if result.get("status") != "completed":
-        raise RuntimeError(f"{title}: {result.get('error', result.get('status'))}")
+        raise RuntimeError(f"Query failed for {title}")
     return result["data"]["rows"]
 
 
@@ -108,6 +109,7 @@ def verify_fixture(client):
     with _ApiServerContext(data / "three_orders_orders.json") as api:
         run = run_sync(fixture_url, api.base_url, data, refunds_csv_path=data / "three_orders_refunds.csv",
                        upper_override=datetime(2026, 10, 5, tzinfo=timezone.utc))
+    verify_reader(fixture_url)
     board = refresh(client)
     for channel, net, count in [("all", 42, 3), ("web", 22, 2), ("marketplace", 20, 1)]:
         results = {title: query(client, board, title, channel) for tab, title, *_ in cards() if tab != 2}
@@ -140,6 +142,7 @@ def verify_fixture(client):
     print("Metabase rejected a mismatched cutoff and verified the restored fixture")
 
 def verify_demo(client, stage):
+    verify_reader(os.environ["DATABASE_URL"])
     state = Path("/app/data/dashboard-ids.json")
     if stage == "failure":
         board = refresh(client)
@@ -176,11 +179,14 @@ def verify_demo(client, stage):
     expect([row[0] for row in history], list(range(4 if failed else 5, 0, -1)))
     by_run = {row[0]: row for row in history}
     expect(by_run[1][4:6], ["10000 / 10000", "903 / 903"])
+    expect(by_run[2][4:7], ["0 / 0", "903 / 0", 0])
+    expect(by_run[4][-1], "VALIDATION_ERROR")
     expect(by_run[3][4:6], ["0 / 0", "908 / 5"])
     expect(by_run[4][4:6], ["0 / 0", "1 / 0"])
     expect(latest[5][3], by_run[published][7])
     expect(latest[1][3], by_run[published][8])
-    print(f"Dashboard {board['id']} ({stage}): publication {published}, net 862501.50 USD, three reports match")
+    print(f"Dashboard {board['id']} ({stage}): publication {published}, net 862501.50 USD, three reports match, "
+          "14 cards, run 2 new_raw=0, reader restrictions verified")
 
 
 def main(stage):

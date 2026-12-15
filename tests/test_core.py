@@ -43,7 +43,7 @@ class CheckCommandTests(unittest.TestCase):
         sync = {"orders_fetched": 10000, "refunds_fetched": 903, "new_raw": 10903,
                 "orders_published": 10000, "refunds_published": 903, "pipeline_s": 1}
         totals = {"net_sales_cents": 86270000}
-        report = {"db_totals": totals, "passed": True, "snapshot_status": "CURRENT", "history_status": "PASS"}
+        report = {"db_totals": totals, "check_s": 1.23}
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             (source / "manifest.json").write_text(json.dumps(totals), encoding="utf-8")
@@ -52,6 +52,7 @@ class CheckCommandTests(unittest.TestCase):
             ) as run:
                 row = next(benchmark.trial_rows(1, source))
             self.assertEqual(row["net_sales_cents"], totals["net_sales_cents"])
+            self.assertEqual(row["check_s"], 1.23)
             command = run.call_args.args[-2]
             for flag in ("--json", "--acceptance", "--require-current"):
                 self.assertIn(flag, command)

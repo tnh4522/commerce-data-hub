@@ -119,14 +119,3 @@ CREATE TABLE IF NOT EXISTS stg.refunds (
 CREATE INDEX IF NOT EXISTS idx_stg_refunds_order_id ON stg.refunds (order_id);
 CREATE INDEX IF NOT EXISTS idx_stg_refunds_item_id ON stg.refunds (item_id);
 CREATE INDEX IF NOT EXISTS idx_stg_refunds_refunded_at ON stg.refunds (refunded_at) WHERE status = 'succeeded';
-
--- Grant read-only access to hub_reader if role exists
-DO $$
-BEGIN
-    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'hub_reader') THEN
-        GRANT USAGE ON SCHEMA stg, mart, ops TO hub_reader;
-        GRANT SELECT ON ALL TABLES IN SCHEMA stg, mart, ops TO hub_reader;
-        ALTER DEFAULT PRIVILEGES IN SCHEMA stg, mart, ops GRANT SELECT ON TABLES TO hub_reader;
-    END IF;
-END
-$$;

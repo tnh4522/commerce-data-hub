@@ -60,11 +60,3 @@ SELECT CASE WHEN issue IS NULL THEN latest_run_id END AS run_id,
        CASE WHEN issue IS NULL THEN latest_upper END AS window_upper,
        issue
 FROM decision;
-
-DO $grant$
-BEGIN
-    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'hub_reader') THEN
-        GRANT SELECT ON ops.publication_guard TO hub_reader;
-    END IF;
-END
-$grant$;

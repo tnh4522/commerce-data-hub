@@ -88,6 +88,7 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
             .format(sql.Literal(sorted(QUALITY_CHECKS_V1)))
         )
         cur.execute(marts_sql)
+        cur.execute((sql_dir / "007_dashboard_access.sql").read_text(encoding="utf-8"))
     conn.commit()
 
 
