@@ -32,6 +32,7 @@ from commerce_hub.mock_api import create_server
 from commerce_hub.pipeline import PipelineFailureError, init_schema, run_check, run_sync
 from commerce_hub.quality import QUALITY_CHECKS_V1
 from dashboard.provision import cards
+from tests.reader_access import reader_url, verify_reader
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = ROOT_DIR / "fixtures"
@@ -103,18 +104,14 @@ class DatabaseIntegrationTests(unittest.TestCase):
             published = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
             self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
 
-        with psycopg.connect(
-            self.db_url, user="hub_reader", password=os.environ.get("READER_PASSWORD", "hub_reader_password")
-        ) as reader:
-            self.assertEqual(reader.execute("SELECT current_user").fetchone(), ("hub_reader",))
-            self.assertEqual(reader.execute(
-                "SELECT has_table_privilege('stg.orders', 'UPDATE'), has_schema_privilege('raw', 'USAGE')"
-            ).fetchone(), (False, False))
-            files = sorted(DASHBOARD_DIR.glob("*.sql"))
-            self.assertEqual(len(files), 6)
-            for path in files:
-                self.assertIsNotNone(reader.execute(path.read_text(encoding="utf-8")).fetchone(), path.name)
-
+        verify_reader(self.db_url)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["check", "--database-url", reader_url(self.db_url), "--sql-only", "--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("hub_checker", json.loads(output.getvalue())["error"])
+        self.assertNotIn("password", output.getvalue())
+        with psycopg.connect(reader_url(self.db_url)) as reader:
             # Bind the same template variables that Metabase supplies to each dashboard card.
             definitions = list(cards())
             self.assertEqual(len(definitions), 14)
@@ -144,6 +141,7 @@ class DatabaseIntegrationTests(unittest.TestCase):
             start_vn = published.window_lower.astimezone(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
             self.assertEqual((latest[5][3], latest[5][5]), (start_vn, "Unknown"))
             failed, initial = all_channels["Sync history"]
+            self.assertEqual(failed[-1], "VALIDATION_ERROR")
             self.assertEqual(failed[4:6], ("0 / 0", "1 / 0"))
             self.assertEqual(initial[4:6], ("3 / 3", "1 / 1"))
             self.assertEqual(initial[7:9], (start_vn, "2026-10-05 07:00:00"))
@@ -171,6 +169,48 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 self.assertEqual(empty[name], [])
             self.assertEqual(empty["Daily net sales by channel (USD)"], [])
             self.assertEqual(empty["Products by original paid date (USD)"], [])
+
+    def test_reader_upgrade_revokes_legacy_grants_and_future_tables(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
+        state = self._published_state()
+        ddl = (ROOT_DIR / "sql/007_dashboard_access.sql").read_text(encoding="utf-8")
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("""
+                GRANT USAGE ON SCHEMA stg, mart, ops TO hub_reader;
+                GRANT SELECT ON ALL TABLES IN SCHEMA stg, mart, ops TO hub_reader;
+                ALTER DEFAULT PRIVILEGES IN SCHEMA stg, mart, ops GRANT SELECT ON TABLES TO hub_reader;
+                UPDATE ops.quarantine SET error_code='private-marker', raw_payload='{"private-marker": 1}';
+                UPDATE ops.pipeline_runs SET error_message='private-marker' WHERE status='failed';
+                CREATE TABLE mart.legacy_probe (value text)
+            """)
+            conn.commit()
+            grants = """SELECT has_column_privilege('hub_reader','stg.orders','customer_id','SELECT'),
+                               has_column_privilege('hub_reader','ops.quarantine','raw_payload','SELECT'),
+                               has_table_privilege('hub_reader','mart.legacy_probe','SELECT')"""
+            conn.execute(ddl)
+            self.assertEqual(conn.execute(grants).fetchone(), (False,) * 3)
+            conn.rollback()
+            self.assertEqual(conn.execute(grants).fetchone(), (True,) * 3)
+            for _ in range(2):
+                init_schema(conn)
+                self.assertEqual(conn.execute(grants).fetchone(), (False,) * 3)
+            for schema in ("mart", "ops", "stg"):
+                conn.execute(f"CREATE TABLE {schema}.future_probe (value text)")
+                self.assertFalse(conn.execute(
+                    "SELECT has_table_privilege('hub_reader', %s, 'SELECT')", (f"{schema}.future_probe",)
+                ).fetchone()[0])
+        verify_reader(self.db_url)
+        with psycopg.connect(reader_url(self.db_url), row_factory=dict_row) as reader:
+            row = reader.execute("SELECT * FROM mart.bi_operations ORDER BY run_id DESC").fetchone()
+            self.assertEqual(row["error_code"], "OTHER")
+            self.assertNotIn("private-marker", str(row))
+            self.assertNotIn("error_message", row)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                reader.execute("SELECT * FROM mart.future_probe")
+        self.assertEqual(self._published_state(), state)
+        self.assertEqual(run_check(self.db_url)["db_totals"]["net_sales_cents"], 4200)
 
     def test_operations_matches_the_checked_run_even_when_cutoff_is_reused(self) -> None:
         sql = (DASHBOARD_DIR / "05_data_operations_runs.sql").read_text(encoding="utf-8")
@@ -585,6 +625,7 @@ class DatabaseIntegrationTests(unittest.TestCase):
         # Simulate the preceding release on a populated test database.
         ddl = (ROOT_DIR / "sql/006_publication_guard.sql").read_text(encoding="utf-8")
         with psycopg.connect(self.db_url) as conn:
+            conn.execute("DROP VIEW mart.bi_operations")
             conn.execute("DROP VIEW ops.publication_guard")
             conn.commit()
             conn.execute(ddl)
@@ -1789,8 +1830,13 @@ class DatabaseIntegrationTests(unittest.TestCase):
     def test_history_requires_proof_without_granting_raw_to_bi(self) -> None:
         with _ApiServerContext(self.tmp_dir / "orders.json") as api:
             run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
-        reader = make_conninfo(self.db_url, user="hub_reader",
-                               password=os.environ.get("READER_PASSWORD", "hub_reader_password"))
+        reader = make_conninfo(self.db_url, options="-c role=hub_checker")
+        self.assertTrue(run_check(reader, data_dir=self.tmp_dir, require_current=True)["passed"])
+        with psycopg.connect(reader) as conn:
+            self.assertEqual(conn.execute("SELECT current_user").fetchone(), ("hub_checker",))
+            self.assertFalse(conn.execute("SELECT has_table_privilege('stg.orders','UPDATE')").fetchone()[0])
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("REVOKE USAGE ON SCHEMA raw FROM hub_checker")
         partial_report = run_check(reader, data_dir=self.tmp_dir)
         self.assertTrue(partial_report["passed"])
         self.assertEqual(partial_report["checkpoint_status"], "PASS")
@@ -1800,6 +1846,8 @@ class DatabaseIntegrationTests(unittest.TestCase):
         self.assertFalse(run_check(reader, data_dir=self.tmp_dir, require_current=True)["passed"])
         with psycopg.connect(reader) as conn:
             self.assertFalse(conn.execute("SELECT has_schema_privilege('raw','USAGE')").fetchone()[0])
+        with psycopg.connect(self.db_url) as conn:
+            init_schema(conn)
 
         # A legacy observation at an older key cannot prove a conflict or reserve it.
         path = self.tmp_dir / "refunds.csv"

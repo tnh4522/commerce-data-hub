@@ -2,7 +2,7 @@
 
 Pipeline dữ liệu tích hợp (Orders API + Refunds CSV -> PostgreSQL 17 -> Metabase) với cơ chế lưu lịch sử phiên bản thô (`raw`), chuẩn hóa/kiểm định hợp đồng dữ liệu, công bố nguyên tử (`stg`), 14 SQL quality checks (`ops`), và các lớp báo cáo tách biệt **Event-Day** và **Paid-Order Cohort** (`mart`).
 
-**[Video demo 47 giây (MP4)](docs/demo/commerce-data-hub.mp4)** · [Ba trang Metabase và case study](docs/CASE_STUDY_EN.md) · [Kết quả và cách đo lại](docs/BENCHMARK.md)
+**[Video demo mốc 20, 53 giây (MP4)](docs/demo/commerce-data-hub.mp4)** · [Ba trang Metabase và case study](docs/CASE_STUDY_EN.md) · [Kết quả và cách đo lại](docs/BENCHMARK.md)
 
 Với 10.000 đơn giả lập, chạy lại cùng nguồn tạo **0 phiên bản raw mới**. Năm khoản hoàn đến muộn làm doanh số ròng giảm **198,50 USD**. Khi lô tiếp theo bị từ chối, dashboard vẫn hiển thị số liệu của lần công bố thành công gần nhất.
 
@@ -13,7 +13,7 @@ Trước khi chạy `sync` trên database cũ, hãy [sao lưu và thử nâng c�
 1. `commerce_hub/generate.py`: Sinh dữ liệu synthetic (10.000 đơn hàng, kênh `web`/`marketplace`, `USD`), `refunds.csv`, `manifest.json` và tiện ích thêm late refund.
 2. `commerce_hub/core.py`: Hợp đồng dữ liệu, chuẩn hóa UTC/cents, kiểm tra xung đột phiên bản và bộ tính toán đối soát độc lập bằng Python.
 3. `commerce_hub/mock_api.py` & `commerce_hub/http_client.py`: Mock Orders API (chuẩn hóa snapshot bất biến, phân trang keyset `(updated_at, order_id)`) và HTTP client có retry hữu hạn (tối đa 4 lần với exponential backoff + jitter, tôn trọng `Retry-After`).
-4. `sql/001_schema.sql`: Định nghĩa các schema `raw`, `stg`, `mart`, `ops`, ràng buộc khóa/grain và quyền đọc `hub_reader`.
+4. `sql/001_schema.sql` định nghĩa các schema và ràng buộc. [SQL 007](sql/007_dashboard_access.sql) giới hạn `hub_reader` ở năm view tổng hợp và cấp quyền đối soát riêng cho `hub_checker`.
 5. `commerce_hub/pipeline.py`: Advisory lock, lưu `raw.records` không ghi đè `first_seen_run_id`, kiểm định và công bố trong một transaction cùng `ops.checkpoints`.
 6. `sql/002_marts.sql` & `sql/003_quality_checks.sql`: Các view tổng hợp không nhân bản số tiền và 14 bài kiểm tra chất lượng SQL.
 7. `dashboard/` gồm 6 truy vấn SQL và [script dựng dashboard](dashboard/provision.py) với 14 thẻ trên 3 trang Metabase.
@@ -58,6 +58,8 @@ python -c "from pathlib import Path; Path('.env').open('xb').write(Path('.env.ex
 
 Đặt `READER_PASSWORD` trong `.env` trước khi tạo volume PostgreSQL mới. Compose dùng giá trị này để tạo tài khoản đọc `hub_reader` và cấu hình kết nối Metabase.
 
+**Nâng cấp từ mốc 19 trở về trước.** Đọc [hướng dẫn chuyển quyền BI](docs/METABASE_HANDOFF.md#chuyển-quyền-bi) trước lần đồng bộ đầu tiên. `sync` áp dụng SQL 007 và thu hồi quyền cũ. Các thẻ lưu SQL cũ cần được cập nhật bằng `dashboard/provision.py` trong cùng đợt chuyển đổi. Dùng tài khoản pipeline hoặc tài khoản được cấp `hub_checker` để chạy `check`. Chỉ tài khoản pipeline ghi được kết quả với `--record`.
+
 ```bash
 docker compose up -d --build --wait postgres mock-api
 ```
@@ -85,7 +87,7 @@ docker compose run --rm pipeline python -m commerce_hub check --acceptance --rec
 | `check --record` | Ghi thêm một bản tóm tắt vào `ops.reconciliation_runs` sau khi kiểm tra. Cần quyền ghi và migration 005. |
 | `check --sql-only` | Kiểm tra SQL và đọc tổng số liệu trong PostgreSQL, bỏ qua tệp cục bộ. |
 
-Với `--data-dir`, trỏ tới bản sao ổn định của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu mọi phiên bản đủ điều kiện với lịch sử công bố trước khi so bản mới nhất với staging và kiểm tra số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Xem `history_status` và `history_issues` trong JSON khi KPI khớp nhưng lịch sử xung đột. Tài khoản BI thiếu quyền đọc lịch sử sẽ thấy `UNKNOWN`. Dùng tài khoản pipeline khi nghiệm thu.
+Với `--data-dir`, trỏ tới bản sao ổn định của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu mọi phiên bản đủ điều kiện với lịch sử công bố trước khi so bản mới nhất với staging và kiểm tra số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Xem `history_status` và `history_issues` trong JSON khi KPI khớp nhưng lịch sử xung đột. Phiên đối soát thiếu quyền đọc raw sẽ thấy `UNKNOWN`. Tài khoản BI chỉ được xem báo cáo. Dùng tài khoản pipeline hoặc nhóm `hub_checker` khi nghiệm thu.
 
 Lệnh đọc checkpoint và các báo cáo trong cùng một giao dịch chỉ đọc. Mốc `upper` thuộc `run_id` công bố thành công gần nhất. Chỉ các phiên bản có `updated_at < upper` được tính vào báo cáo. Manifest mô tả toàn bộ tệp nguồn, kể cả các dòng chờ lượt sau. Xem [quy tắc tính KPI](docs/KPI_DEFINITIONS.md).
 
@@ -158,10 +160,10 @@ Khởi động mock API chưa tạo lượt đồng bộ. Nếu `sync` đã tạ
 
 Mỗi lần đồng bộ đọc lại `refunds.csv`. Tệp cần có đủ tám cột như [CSV mẫu](fixtures/three_orders_refunds.csv), mỗi cột xuất hiện đúng một lần. Tệp chỉ có tiêu đề hợp lệ và snapshot đơn hàng `[]` đều được chấp nhận. Nếu thiếu CSV hoặc sai cấu trúc, hãy sửa nguồn rồi chạy lại `sync`.
 
-**Trước khi nâng cấp volume đã có dữ liệu**, dùng tài khoản đọc để thống kê đơn vi phạm thứ tự thời gian. Lệnh dưới đây dùng cấu hình Compose mặc định.
+**Trước khi nâng cấp volume đã có dữ liệu**, dùng phiên chỉ đọc của tài khoản pipeline để thống kê đơn vi phạm thứ tự thời gian. Lệnh dưới đây dùng cấu hình Compose mặc định.
 
 ```bash
-docker compose exec -T postgres psql -X -U hub_reader -d commerce -c "SELECT COUNT(*) AS bad_timestamps FROM stg.orders WHERE updated_at < created_at OR updated_at < paid_at"
+docker compose exec -T -e PGOPTIONS="-c default_transaction_read_only=on" postgres psql -X -U hub_admin -d commerce -c "SELECT COUNT(*) AS bad_timestamps FROM stg.orders WHERE updated_at < created_at OR updated_at < paid_at"
 ```
 
 Nếu có dòng vi phạm, đối chiếu với nguồn và yêu cầu bản sửa có `updated_at` mới hơn. Với đơn đã thanh toán, cần `created_at <= paid_at <= updated_at`. Pipeline không tự sửa ngày hoặc thay đổi ràng buộc trên bảng cũ.

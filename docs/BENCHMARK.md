@@ -1,5 +1,21 @@
 # Sync benchmark on PostgreSQL 17
 
+## Milestone 20 verification
+
+On 15 December 2026, [9d8a561](https://github.com/tnh4522/commerce-data-hub/commit/9d8a5618a7dfa39098aef2953421ab1b989731d2) passed [nine syncs and nine strict checks](benchmarks/m20.csv). All three unchanged runs read 903 refunds, produced `new_raw=0` and kept USD 862,700.00 in net sales. Five additional refunds brought each trial to USD 862,501.50.
+
+| Step | Sync (s) | Sync with Compose (s) | Check (s) | Check with Compose (s) |
+|---|---:|---:|---:|---:|
+| Full load | 9.763 (9.549–9.874) | 11.952 (11.780–12.106) | 2.219 (2.123–2.374) | 4.561 (4.510–4.838) |
+| Unchanged | 0.969 (0.918–0.978) | 3.284 (3.167–3.658) | 2.234 (2.072–2.328) | 4.494 (4.381–4.566) |
+| Five late refunds | 0.945 (0.941–1.386) | 3.115 (3.080–3.807) | 2.155 (2.055–2.170) | 4.356 (4.314–4.600) |
+
+Each cell shows the median and observed range over three fresh databases. The [runner](../scripts/benchmark.py) timed `run_sync` and the CLI call `check --acceptance --require-current --json` separately inside the containers. Each outer timer includes the corresponding Compose invocation. The full snapshot check took longer than either incremental sync inside the container. These measurements do not isolate individual SQL queries, and no performance tuning was applied.
+
+[Service measurements](benchmarks/m20-services.csv) cover one observation each. PostgreSQL and the mock API started in 6.382 s with images built and a new volume. The separate [Metabase rehearsal](RECOVERY.md) took 2.072 s to back up and 76.068 s to restore and verify. The rehearsal and test suites finished before the benchmark. The isolated test database was idle. OS and Docker caches were left warm. The same mock API served all trials, each with a private copy of the verified seed.
+
+The Windows host used Python 3.14.5, Docker Engine 29.6.2 and Compose 5.3.1 with 8 CPUs and 7.67 GiB of Docker memory. The pipeline used Python 3.12.16 and psycopg 3.3.10. The Python, PostgreSQL 17.12 and Metabase v0.65.9.4 image digests matched the milestone 15 table below.
+
 ## Milestone 15 verification
 
 On 15 December 2026, a clean checkout of [4de155a](https://github.com/tnh4522/commerce-data-hub/commit/4de155aa799ba56bb0e06e191a0e22238ae762b9) completed [nine measurements](benchmarks/m15.csv). **Every second sync read 903 refunds and returned `new_raw=0`** with no writes to staging and unchanged net sales. All nine acceptance checks required a current snapshot. Five late refunds reduced net sales by USD 198.50 in each trial.

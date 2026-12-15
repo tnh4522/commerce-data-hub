@@ -139,11 +139,3 @@ GROUP BY
     o.channel,
     o.currency,
     oi.sku;
-
-DO $$
-BEGIN
-    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'hub_reader') THEN
-        GRANT SELECT ON mart.order_metrics, mart.daily_sales, mart.daily_order_cohorts, mart.product_sales TO hub_reader;
-    END IF;
-END
-$$;

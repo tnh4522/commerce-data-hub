@@ -123,18 +123,28 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if args.command == "check":
+        from psycopg.errors import InsufficientPrivilege
+
         from commerce_hub.pipeline import run_check
 
         if args.require_current and (args.sql_only or args.changes):
             parser.error("--require-current cannot be used with --changes or --sql-only")
-        report = run_check(
-            args.database_url,
-            data_dir=None if args.sql_only else args.data_dir,
-            acceptance=args.acceptance,
-            changes_only=args.changes,
-            require_current=args.require_current,
-            record=args.record,
-        )
+        try:
+            report = run_check(
+                args.database_url,
+                data_dir=None if args.sql_only else args.data_dir,
+                acceptance=args.acceptance,
+                changes_only=args.changes,
+                require_current=args.require_current,
+                record=args.record,
+            )
+        except InsufficientPrivilege:
+            message = "Check requires hub_checker access. Use the pipeline account for --record."
+            if args.json:
+                print(json.dumps({"passed": False, "error": message}))
+            else:
+                print(message, file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(report))
             return 0 if report["passed"] else 1

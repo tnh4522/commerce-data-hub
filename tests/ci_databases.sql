@@ -1,5 +1,6 @@
 -- Run after docker/init-db.sql on a fresh, disposable PostgreSQL cluster.
 CREATE ROLE commerce_ci LOGIN PASSWORD 'ci-test';
+GRANT hub_checker TO commerce_ci WITH INHERIT FALSE, SET TRUE;
 GRANT CONNECT, CREATE ON DATABASE commerce_test TO commerce_ci;
 
 -- A second database lets the suite prove that a misdirected reset is refused.

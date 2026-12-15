@@ -1,10 +1,12 @@
 # How five late refunds changed the sales report
 
-[Watch the 47-second demo (MP4)](demo/commerce-data-hub.mp4) · [Reproduce the walkthrough](../README.md) · [Inspect the benchmark](BENCHMARK.md)
+[Watch the 53-second milestone 20 demo (MP4)](demo/commerce-data-hub.mp4) · [Reproduce the walkthrough](../README.md) · [Inspect the benchmark](BENCHMARK.md)
 
 A retailer sells through its website and a marketplace. The orders API and the refund export arrive on different schedules. When a refund appears days after payment, finance needs to know **when the money went back**, while merchandising needs to know **what the original orders earned**.
 
 I tested both questions on 10,000 synthetic orders with the [automated walkthrough](../scripts/demo.ps1). Five late refunds reduced net sales by **USD 198.50**. Just three additional orders joined the set of refunded orders. The number of paid orders stayed at 8,509.
+
+The first six seconds show the rerun measured on [9d8a561](https://github.com/tnh4522/commerce-data-hub/commit/9d8a5618a7dfa39098aef2953421ab1b989731d2). Run 2 read 903 refunds, wrote no staging rows and returned `new_raw=0`. The remaining footage and screenshots show the earlier dashboard walkthrough. The [API rehearsal](RECOVERY.md) checks the saved cards on the new build.
 
 ## From initial load to recovery
 
@@ -55,7 +57,13 @@ Run 5 used the original verified export again. It published no duplicate rows, r
 - **Publish.** A [single writer](../commerce_hub/pipeline.py) records raw versions before validating the merged state. Staging changes, [14 SQL checks](../sql/003_quality_checks.sql) and checkpoint advancement share a transaction. Only versions earlier than the cutoff are eligible.
 - **Report.** Order lines and refunds are aggregated separately before joining. This keeps multiple refunds from multiplying line revenue. The [reference calculation](../commerce_hub/core.py) independently checks amounts in integer cents by date, channel, currency and SKU. See the [KPI definitions](KPI_DEFINITIONS.md) for a three-order example.
 
+## What the dashboard can read
+
+On the old schema, a test login could read customer IDs, quarantined payloads and newly created tables. We reproduced those permissions with synthetic records. The dashboard now reads [five aggregate views](../sql/007_dashboard_access.sql). It shows the failure code and the published run without exposing the underlying order or the error message. Operators can verify individual versions through a separate read-only role. Only the pipeline records the audit.
+
 ## What changed after profiling
+
+In [milestone 20](BENCHMARK.md#milestone-20-verification), an unchanged sync took a median **0.969 seconds** inside the container. Checking the full source and its publication history took another **2.234 seconds**. Including Compose, the two separate commands took 3.284 and 4.494 seconds respectively. A scheduler needs to allow time for both.
 
 The [milestone 10 rerun](BENCHMARK.md#milestone-10-verification) took a median of 0.765 seconds inside the pipeline and 3.055 seconds including Compose. In the earlier performance benchmark, the median unchanged sync fell from **13.273 s to 2.830 s** including Compose startup. The initial load now refreshes PostgreSQL statistics before the mart checks. The [benchmark](BENCHMARK.md) includes per-trial timings, input and publication counts, hardware and replication steps.
 

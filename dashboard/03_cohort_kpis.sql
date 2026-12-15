@@ -32,7 +32,7 @@ SELECT
         THEN ROUND((SUM(c.refunded_orders)::NUMERIC / SUM(c.paid_orders)) * 100.0, 2)
         ELSE NULL
     END AS refunded_order_rate_pct
-FROM mart.daily_order_cohorts c
+FROM mart.bi_daily_order_cohorts c
 CROSS JOIN params p
 WHERE c.paid_date_vn BETWEEN p.date_from AND p.date_to
   AND (p.channel_filter IS NULL OR c.channel = p.channel_filter);

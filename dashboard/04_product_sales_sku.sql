@@ -20,7 +20,7 @@ SELECT
     ROUND(SUM(ps.merchandise_sales_cents) / 100.0, 2) AS merchandise_sales_usd,
     ROUND(SUM(ps.known_refunds_cents) / 100.0, 2) AS known_refunds_usd,
     ROUND(SUM(ps.cohort_net_sales_cents) / 100.0, 2) AS cohort_net_sales_usd
-FROM mart.product_sales ps
+FROM mart.bi_product_sales ps
 CROSS JOIN params p
 WHERE ps.paid_date_vn BETWEEN p.date_from AND p.date_to
   AND (p.channel_filter IS NULL OR ps.channel = p.channel_filter)

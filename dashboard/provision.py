@@ -56,7 +56,11 @@ class Metabase:
             })
         probe = self.request("POST", "/dataset", {
             "database": db["id"], "type": "native",
-            "native": {"query": "SELECT current_user, current_database(), to_regclass('mart.daily_sales') IS NOT NULL"},
+            "native": {"query": """SELECT current_user, current_database(),
+                has_table_privilege('mart.bi_operations', 'SELECT')
+                AND NOT has_schema_privilege('stg', 'USAGE')
+                AND NOT has_schema_privilege('ops', 'USAGE')
+                AND NOT has_schema_privilege('raw', 'USAGE')"""},
         })
         if probe.get("data", {}).get("rows") != [["hub_reader", db_name, True]]:
             raise RuntimeError(f"Check the reader connection '{self.source}' and run sync before provisioning.")
@@ -203,7 +207,7 @@ def cards():
                new_raw_versions AS "New raw",
                to_char(window_lower AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS') AS "Start (VN)",
                to_char(window_upper AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD HH24:MI:SS') AS "Cutoff (UTC+7)",
-               duration_seconds AS "Seconds", split_part(error_message, ' ', 1) AS "Error code"
+               duration_seconds AS "Seconds", error_code AS "Error code"
         FROM ({runs}) history ORDER BY run_id DESC
     """
     yield 2, "Sync history", history, "table", {}, (0, 13, 24, 7)

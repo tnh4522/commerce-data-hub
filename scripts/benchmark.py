@@ -52,10 +52,22 @@ print(json.dumps({
 }))
 """
 CHECK = CONNECT + """
+import io
+import json
+import time
+from contextlib import redirect_stdout
 from commerce_hub.__main__ import main
 
 os.environ["DATABASE_URL"] = url
-sys.exit(main(["check", "--acceptance", "--require-current", "--json"]))
+output = io.StringIO()
+started = time.perf_counter()
+with redirect_stdout(output):
+    status = main(["check", "--acceptance", "--require-current", "--json"])
+elapsed = time.perf_counter() - started
+if status:
+    sys.exit("Strict acceptance failed")
+report = json.loads(output.getvalue())
+print(json.dumps({"db_totals": report["db_totals"], "check_s": round(elapsed, 3)}))
 """
 
 
@@ -100,7 +112,9 @@ def trial_rows(trial, source):
         wall = time.perf_counter() - start
         result = json.loads(output)
 
+        start = time.perf_counter()
         report = json.loads(compose(*command, CHECK, database))
+        check_wall = time.perf_counter() - start
         totals = report["db_totals"]
         manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
         if totals["net_sales_cents"] != manifest["net_sales_cents"]:
@@ -112,6 +126,7 @@ def trial_rows(trial, source):
         if counts != expected:
             sys.exit(f"Unexpected counts for {step}: {counts}, expected {expected}")
         yield {"trial": trial, "step": step, "compose_s": round(wall, 3), **result,
+               "check_s": report["check_s"], "check_compose_s": round(check_wall, 3),
                "net_sales_cents": totals["net_sales_cents"]}
 
 
@@ -136,7 +151,7 @@ def main():
                     print(row, flush=True)
 
     for step in EXPECTED:
-        for metric in ("pipeline_s", "compose_s"):
+        for metric in ("pipeline_s", "compose_s", "check_s", "check_compose_s"):
             times = [row[metric] for row in rows if row["step"] == step]
             print(f"{step} {metric}: median {median(times):.3f}, range {min(times):.3f}-{max(times):.3f}")
 
