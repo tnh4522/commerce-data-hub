@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+import psycopg
+
 from commerce_hub.pipeline import run_sync
 from dashboard.provision import API, NAME, SOURCE, TABS, Metabase, cards, provision
 from tests.test_integration_db import _ApiServerContext
@@ -102,10 +104,10 @@ def query(client, board, title, channel="all", start="2026-09-01", end="2026-11-
 
 def verify_fixture(client):
     data = Path("/app/fixtures")
+    fixture_url = "postgresql://hub_admin:hub_admin_password@postgres:5432/commerce_fixture"
     with _ApiServerContext(data / "three_orders_orders.json") as api:
-        run_sync("postgresql://hub_admin:hub_admin_password@postgres:5432/commerce_fixture",
-                 api.base_url, data, refunds_csv_path=data / "three_orders_refunds.csv",
-                 upper_override=datetime(2026, 10, 5, tzinfo=timezone.utc))
+        run = run_sync(fixture_url, api.base_url, data, refunds_csv_path=data / "three_orders_refunds.csv",
+                       upper_override=datetime(2026, 10, 5, tzinfo=timezone.utc))
     board = refresh(client)
     for channel, net, count in [("all", 42, 3), ("web", 22, 2), ("marketplace", 20, 1)]:
         results = {title: query(client, board, title, channel) for tab, title, *_ in cards() if tab != 2}
@@ -122,6 +124,20 @@ def verify_fixture(client):
     expect(query(client, board, "Sync history")[0][4:6], ["3 / 3", "1 / 1"])
     expect(len(query(client, board, DIFF)), 3)
     print("Fixture passed via Metabase: all, web, marketplace, refund -6 USD, AOV 12 USD, empty range")
+
+    # Only the disposable three-order database is changed. The API uses a separate reader connection.
+    with psycopg.connect(fixture_url, autocommit=True) as conn:
+        expect(conn.execute("SELECT current_database()").fetchone(), ("commerce_fixture",))
+        try:
+            conn.execute("UPDATE ops.checkpoints SET last_successful_upper = last_successful_upper + interval '1 hour'")
+            panel = query(client, board, LATEST)
+            expect(panel[0][3], "Invalid · CUTOFF_MISMATCH")
+            expect(panel[1][1], "14/14 passed")
+            expect(panel[1][3], None)
+        finally:
+            conn.execute("UPDATE ops.checkpoints SET last_successful_upper = %s", (run.window_upper,))
+        expect(query(client, board, LATEST)[0][3], f"{run.run_id} · 14/14 passed")
+    print("Metabase rejected a mismatched cutoff and verified the restored fixture")
 
 def verify_demo(client, stage):
     state = Path("/app/data/dashboard-ids.json")

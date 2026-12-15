@@ -165,7 +165,8 @@ def cards():
         SELECT panel.* FROM (SELECT * FROM ({runs}) history ORDER BY run_id DESC LIMIT 1) h
         CROSS JOIN LATERAL (VALUES
             ('Run', h.run_id || ' · ' || h.status,
-             'Run', h.published_run_id || ' · ' || COALESCE(h.published_checks, 'Not run'),
+             'Run', COALESCE('Invalid · ' || h.publication_error,
+                             h.published_run_id || ' · ' || h.published_checks, 'Not published'),
              'Check', COALESCE('#' || h.check_id || ' · ' || h.scope ||
                       CASE WHEN h.audit_passed THEN ' · PASS' ELSE ' · FAIL' END, 'Not recorded')),
             ('SQL checks', h.check_result,

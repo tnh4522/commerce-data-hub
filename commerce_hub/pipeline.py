@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -72,10 +73,12 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
     marts_sql = (sql_dir / "002_marts.sql").read_text(encoding="utf-8")
     history_sql = (sql_dir / "004_accepted_history.sql").read_text(encoding="utf-8")
     reconciliation_sql = (sql_dir / "005_reconciliation.sql").read_text(encoding="utf-8")
+    guard_sql = (sql_dir / "006_publication_guard.sql").read_text(encoding="utf-8")
     with conn.cursor() as cur:
         cur.execute(schema_sql)
         cur.execute(history_sql)
         cur.execute(reconciliation_sql)
+        cur.execute(guard_sql)
         # Expose the same versioned contract to standalone SQL and Metabase.
         # Never infer the expected names from potentially incomplete run results.
         cur.execute(
@@ -84,6 +87,22 @@ def init_schema(conn: psycopg.Connection[Any], sql_dir: Path = SQL_DIR) -> None:
         )
         cur.execute(marts_sql)
     conn.commit()
+
+
+def _publication(conn: psycopg.Connection[Any]) -> dict[str, Any]:
+    """Read the same decision as BI. A read-only check must never install the view."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT to_regclass('ops.publication_guard') IS NOT NULL AS ready")
+        if cur.fetchone()["ready"]:
+            cur.execute("SELECT run_id, window_upper, issue FROM ops.publication_guard")
+            row = cur.fetchone()
+            if row is not None:
+                return row
+    return {"run_id": None, "window_upper": None, "issue": {"code": "GUARD_UNAVAILABLE"}}
+
+
+def _publication_error(issue: dict[str, Any]) -> str:
+    return "PUBLICATION_ERROR " + json.dumps(issue, sort_keys=True)
 
 
 def _record_quarantine_and_fail(
@@ -291,14 +310,15 @@ def run_sync(
             """
         )
         upper = _ensure_utc(upper_override or datetime.now(timezone.utc).replace(microsecond=0))
+        publication = _publication(conn)
+        issue = publication["issue"]
+        checkpoint_dt = _ensure_utc(publication["window_upper"]) if publication["window_upper"] else None
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT last_successful_upper FROM ops.checkpoints WHERE source_name = %s",
-                (SOURCE_NAME,),
-            )
-            row = cur.fetchone()
-            checkpoint_dt = _ensure_utc(row[0]) if row is not None else None
-            if full or checkpoint_dt is None:
+            if issue:
+                # No extraction window is safe. Record an empty attempt for diagnostics.
+                lower = upper
+                mode = "full" if full else "incremental"
+            elif full or checkpoint_dt is None:
                 lower = EPOCH_UTC
                 mode = "full"
             else:
@@ -315,6 +335,15 @@ def run_sync(
             )
             run_id = int(cur.fetchone()[0])
         conn.commit()
+
+        if issue:
+            message = _publication_error(issue)
+            _record_quarantine_and_fail(
+                conn, run_id=run_id, source_type=issue.get("source_type", "batch"),
+                source_id=issue.get("source_id", SOURCE_NAME),
+                error_code="PUBLICATION_ERROR", error_message=message,
+            )
+            raise PipelineFailureError(message)
 
         stage = "window"
         quality_rows = None
@@ -617,17 +646,9 @@ def run_check(
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             checked_at = cur.execute("SELECT transaction_timestamp() AS ts").fetchone()["ts"]
-            cur.execute(
-                """
-                SELECT c.run_id, c.last_successful_upper AS window_upper
-                FROM ops.checkpoints c
-                JOIN ops.pipeline_runs r ON r.run_id = c.run_id
-                WHERE c.source_name = %s AND r.status = 'success' AND r.window_upper = c.last_successful_upper
-                """,
-                (SOURCE_NAME,),
-            )
-            publication = cur.fetchone()
-            upper = publication["window_upper"] if publication else None
+            publication = _publication(conn)
+            upper = publication["window_upper"]
+            guard_issue = publication["issue"]
             sql_error = None
             try:
                 checks = read_quality_checks(cur, quality_sql)
@@ -671,7 +692,13 @@ def run_check(
     # constraint. Neither changes the outcome of the checkpoint comparison.
     checkpoint_status = "UNKNOWN"
     snapshot_status = "UNKNOWN"
-    if result.scope == "snapshot" and publication:
+    if guard_issue:
+        coverage["publication"] = "FAIL"
+        reconciliation_errors.insert(0, _publication_error(guard_issue))
+        checkpoint_status = "FAIL"
+    elif upper is not None:
+        coverage["publication"] = "PASS"
+    if result.scope == "snapshot" and upper is not None:
         checkpoint_failed = any(
             status == "FAIL" for name, status in coverage.items() if name not in ("manifest.json", "acceptance")
         )
@@ -708,7 +735,8 @@ def run_check(
         "history_note": result.history_note,
         "source_counts": result.sources,
         "differences": result.differences,
-        "run_id": publication["run_id"] if publication else None,
+        "publication_issue": guard_issue,
+        "run_id": publication["run_id"],
         "window_upper": _ensure_utc(upper).isoformat() if upper else None,
         "coverage": coverage,
         "checks": checks,
@@ -730,7 +758,8 @@ def run_check(
                     RETURNING check_id
                     """,
                     (report["run_id"], upper, checked_at, result.scope, report["passed"], checkpoint_status,
-                     snapshot_status, Jsonb(coverage), Jsonb(result.sources)),
+                     snapshot_status, Jsonb({**coverage, "publication_issue": guard_issue} if guard_issue else coverage),
+                     Jsonb(result.sources)),
                 ).fetchone()[0]
         except psycopg.Error as exc:
             report["passed"] = False

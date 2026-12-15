@@ -168,6 +168,7 @@ Nếu có dòng vi phạm, đối chiếu với nguồn và yêu cầu bản s�
 
 | Mã lỗi khi đồng bộ | Cách kiểm tra và phục hồi |
 |---|---|
+| `PUBLICATION_ERROR` | Dừng ghi. Kiểm tra [điểm công bố](docs/RECONCILIATION.md#xác-minh-điểm-công-bố-trước-khi-đọc-bù) và bản sao đã xác minh trước khi đọc bù. Cả `sync` và `sync --full` đều dừng trước khi đọc nguồn. |
 | `WINDOW_ERROR` | So sánh `upper` và `last_successful_upper` trong log, kiểm tra đồng hồ trước khi chạy lại. Cả nạp đủ và tăng dần đều từ chối mốc lùi. Có thể chạy lại cùng giây. |
 | `VALIDATION_ERROR` | Tra ID và trường lỗi trong `ops.quarantine`. Ví dụ, sửa giá trị `--5` ở cột `amount_cents` theo chứng từ hoàn tiền rồi chạy lại. |
 | `EXTRACT_ERROR` | Kiểm tra nguồn và phân trang. API phải trả đơn trong `[lower, upper)`, tăng nghiêm ngặt theo `(updated_at, order_id)` xuyên suốt các trang. Mỗi trang có `next_cursor` dạng chuỗi không rỗng hoặc `null` cho trang cuối. |
@@ -226,7 +227,7 @@ docker compose run --rm --build pipeline python -m unittest discover -s tests -v
 
 ## Thiết lập Dashboard trên Metabase
 
-Compose ghim Metabase `v0.65.9.4`. Các thẻ vận hành cần [migration 005](sql/005_reconciliation.sql) và view `ops.quality_checks_v1` do `sync` tạo từ [14 tên kiểm định](commerce_hub/quality.py). Sau khi chạy `sync` thành công bằng image mới và `check --record`, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
+Compose ghim Metabase `v0.65.9.4`. Các thẻ vận hành cần [migration 005](sql/005_reconciliation.sql), [view kiểm tra điểm công bố](sql/006_publication_guard.sql) và view `ops.quality_checks_v1` do `sync` tạo từ [14 tên kiểm định](commerce_hub/quality.py). Sau khi chạy `sync` thành công bằng image mới và `check --record`, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
 
 ```bash
 docker compose run --rm --no-deps --build pipeline python dashboard/provision.py
