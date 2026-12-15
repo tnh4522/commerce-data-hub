@@ -19,6 +19,31 @@ Pipeline kiểm tra trạng thái cuối của toàn lô trước khi ghi. Mọi
 
 Nếu lô bị từ chối, xem `source_id`, `error_code` và `error_message` trong `ops.quarantine`. Đối chiếu tất cả khoản hoàn liên quan trước khi thử lại. Khi cần quay lại image cũ, giữ nguyên lịch sử và bản nguồn trước thay đổi, tạm dừng các lô cần chuyển tham chiếu vì image cũ có thể xóa dòng quá sớm.
 
+### Khi bản chuyển dòng chưa qua giờ chốt
+
+CSV có thể chứa bản mới của một khoản hoàn với `updated_at >= upper`. Trước khi ghi staging, [pipeline](../commerce_hub/pipeline.py) so bản chờ mới nhất của từng mã với khoản hoàn sẽ có hiệu lực tại mốc chốt. Nếu bản chờ cần chuyển sang dòng khác có trong phiên bản đơn sắp công bố, cả lô dừng với `PENDING_REFUND_MOVE`. Cách này giữ phiên bản đơn cho lần chạy tiếp theo. Quy tắc dựa vào thời điểm cập nhật, độc lập với giá trị cột `status` của khoản hoàn.
+
+| Tình huống | Kết quả |
+|---|---|
+| Dòng cũ còn hoặc bị thay, dòng mới có trong đơn, khoản chuyển đúng biên hoặc muộn hơn | Giữ nguyên checkpoint, staging, chủ dòng và lịch sử công bố. Raw lưu những bản đã nhận. |
+| Khoản chuyển trước biên, đơn cũng mới và nằm trong cửa sổ | Công bố cả hai cùng giao dịch sau khi kiểm tra chủ đơn, dòng đích và hạn mức. Lỗi SQL hoàn tác cả hai. |
+| Nhiều khoản hoàn cùng đơn hoặc nhiều đơn trong lô | Chỉ cần một bản chuyển đang chờ để dừng cả lô. Thông báo nêu số mã cần chuyển và thời điểm muộn nhất phải vượt qua. |
+| Khoản hoàn mới chưa có phiên bản tại mốc chốt, hoặc chỉ thay tiền hay trạng thái trên cùng dòng | Không giữ đơn vì khoản chờ này. Chỉ bản đủ điều kiện mới tham gia tính tiền. |
+| Bản chờ mới hơn hủy việc chuyển dòng | So bản mới nhất theo thời gian, bất kể thứ tự CSV. Nếu lô chứa các bản mâu thuẫn cùng giờ về việc chuyển, xử lý `VERSION_CONFLICT`. Khi đủ điều kiện, mọi phiên bản vẫn phải qua kiểm tra xung đột. |
+| Nguồn sửa bản chưa công bố hoặc bỏ mã hoàn khỏi CSV tiếp theo | Kiểm lại theo tệp mới. Không phát lại từ raw hay suy ra xóa. Khoản đã công bố vẫn cần dòng hợp lệ, kể cả khi thiếu mã trong CSV. |
+| Dòng đích chưa có trong phiên bản đơn đang xét | Cần phiên bản đơn khác chứa dòng đích. Nếu dòng hiện hành đã mất, kiểm tra tham chiếu vẫn từ chối lô. |
+| Đổi sang đơn khác, vượt hạn mức hoặc thiếu đơn mới khi khoản chuyển đã đủ điều kiện | Từ chối lô. Yêu cầu nguồn sửa theo hợp đồng. |
+
+**Ca C5 trên ba đơn mẫu.** Các giờ sau tính theo UTC tháng 10/2026. Sau khi chốt lúc 00:00 ngày 05, tách đơn `ORD000001` thành dòng cũ 1.000 cent và dòng `NEW` 800 cent lúc 01:00 cùng ngày. Khoản `REF000001` 600 cent chuyển sang `NEW` lúc 00:00 ngày 06. Trên bản trước mốc 19, chốt đúng lúc đó công bố riêng đơn và cả hai lần nạp đủ ngày 07 và 08 đều thiếu đơn mới. Với bản sửa, lượt 2 dừng, giữ lượt 1 và ghi hai quan sát mới. Chốt ngày 07 với cùng nguồn công bố một đơn và một khoản hoàn, giữ 4.200 cent và một tham chiếu `NEW`. Lượt chạy lại có `new_raw=0`.
+
+**Cách xử lý**
+
+1. Tra `ops.quarantine` theo `run_id`. Khi gặp `PENDING_REFUND_MOVE`, xem ID khoản hoàn, đơn, dòng cũ, dòng mới và mốc `upper >` trong `error_message`. Lượt có trạng thái `failed`, hai bộ đếm công bố bằng 0. Khi chuẩn hóa xong CSV, `refunds_pending` đếm mọi dòng chưa đến hạn, kể cả các dòng không cần chuyển.
+2. Giữ đủ cặp phiên bản ở nguồn. Chờ giờ chốt vượt hẳn mốc ghi trong lỗi rồi chạy `sync`. Nếu giờ cập nhật đơn trước checkpoint thành công gần nhất trừ 48 giờ, dùng `sync --full`. Sau đó chạy `check --require-current --json` trên snapshot đầy đủ, đối chiếu mã lượt, tham chiếu và số tiền.
+3. Nếu CSV chuyển dòng chỉ xuất hiện sau khi đơn đã công bố, nạp đủ cũng không làm phiên bản đơn cũ trở thành mới. Yêu cầu nguồn phát hành lại đơn có dòng đích với `updated_at` mới hơn và cung cấp lại khoản chuyển chưa công bố trong cùng lô. Không tự đổi giờ trong DB.
+
+**Tác động và hoàn tác.** Trong [bài thử hai đơn](../tests/test_integration_db.py), thay đổi kênh của đơn độc lập cũng phải đợi. Khi dữ liệu hợp lệ, lượt sau công bố cả hai đơn và một khoản hoàn mà không thêm raw. Giữ một checkpoint chung cho đến khi có thể theo dõi riêng các đơn bị trì hoãn. Nếu phải quay lại image cũ, dừng các lô chuyển dòng trước, giữ bản nguồn và lịch sử, rồi yêu cầu xuất lại cặp phiên bản như trên. Mốc này không đổi schema hoặc quyền.
+
 ### Lần nhận có thời gian nguồn sai
 
 Nếu API trả đơn có ID hợp lệ nhưng `updated_at` sai, pipeline giữ đơn gây lỗi và dừng ở `EXTRACT_ERROR`. Với CSV, lỗi thời gian nguồn được phát hiện khi chuẩn hóa. Từ phiên bản 4, mỗi payload sai thời gian có `source_updated_at IS NULL`, nhận diện theo loại nguồn, ID và hash. Mỗi lượt nhận có một liên kết riêng với thời điểm ghi nhận trong database. Truy vấn bằng tài khoản sở hữu schema.

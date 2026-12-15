@@ -44,6 +44,10 @@ class VersionConflictError(ValidationError):
     """Raised when the same (entity_id, updated_at) has a different payload hash."""
 
 
+class PendingRefundMove(ValidationError):
+    """Publishing the order now would leave a known refund move without its revision."""
+
+
 @dataclass(frozen=True)
 class NormalizedOrderItem:
     item_id: str
@@ -495,6 +499,49 @@ def select_latest_refunds(records: list[NormalizedRefund]) -> dict[str, Normaliz
                 entity_id=refund.refund_id,
             )
     return latest
+
+
+def validate_pending_refund_moves(
+    orders_to_publish: list[NormalizedOrder],
+    refunds_at_cutoff: dict[str, NormalizedRefund],
+    pending: list[NormalizedRefund],
+) -> None:
+    """Keep a matching order revision available until its refund can move with it."""
+    if not pending or not orders_to_publish:
+        return
+    targets = {order.order_id: {item.item_id for item in order.items} for order in orders_to_publish}
+    # A later CSV correction may cancel an earlier move. Consider only the
+    # newest timestamp per affected refund, retaining ties to detect conflicts.
+    newest: dict[str, list[NormalizedRefund]] = {}
+    for row in pending:
+        current = refunds_at_cutoff.get(row.refund_id)
+        if not current or current.order_id not in targets or row.updated_at <= current.updated_at:
+            continue
+        versions = newest.get(row.refund_id)
+        if not versions or row.updated_at > versions[0].updated_at:
+            newest[row.refund_id] = [row]
+        elif row.updated_at == versions[0].updated_at:
+            versions.append(row)
+
+    moves = []
+    for key, versions in newest.items():
+        current = refunds_at_cutoff[key]
+        if all(r.order_id == current.order_id and r.item_id == current.item_id for r in versions):
+            continue  # Amount/status changes are validated only once eligible.
+        row = select_latest_refunds([current, *versions])[key]
+        # A target absent from this order needs a different revision anyway.
+        if row.item_id != current.item_id and row.item_id in targets[row.order_id]:
+            moves.append(row)
+    if moves:
+        # One retry must clear every known move, even across multiple orders.
+        move = max(moves, key=lambda r: (r.updated_at, r.refund_id))
+        current = refunds_at_cutoff[move.refund_id]
+        raise PendingRefundMove(
+            f"Holding batch. Pending refund moves: {len(moves)}. Refund {move.refund_id} "
+            f"on order {move.order_id} moves from {current.item_id} to {move.item_id}. "
+            f"Retry the order and refund together with upper > {move.updated_at.isoformat()}",
+            entity_type="refund", entity_id=move.refund_id,
+        )
 
 
 def validate_refunds_against_orders(

@@ -1037,7 +1037,6 @@ class DatabaseIntegrationTests(unittest.TestCase):
         cases = [
             ("omitted", [], "ITM0000001 not in order"),
             ("not moved", [moved.replace("REPLACEMENT", "ITM0000001")], "ITM0000001 not in order"),
-            ("pending", [moved.replace(BASE_TIME.isoformat(), NEXT_TIME.isoformat())], "ITM0000001 not in order"),
             ("foreign item", [other], "ITM0000002 not in order"),
             ("foreign order", [other.replace("ORD000001", "ORD000002")], "ORD000002"),
         ]
@@ -1046,6 +1045,11 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 with self.subTest(name=name):
                     path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
                     self._assert_replacement_rejected(api, "VALIDATION_ERROR", "refund", "REF000001", reason)
+            pending = moved.replace(BASE_TIME.isoformat(), NEXT_TIME.isoformat())
+            path.write_text("\n".join([header, pending]), encoding="utf-8")
+            self._assert_replacement_rejected(
+                api, "PENDING_REFUND_MOVE", "refund", "REF000001", NEXT_TIME.isoformat()
+            )
             path.write_text("\n".join([header, moved, excess]), encoding="utf-8")
             self._assert_replacement_rejected(api, "VALIDATION_ERROR", "order_item", "REPLACEMENT", "Over-refund")
             path.write_text("\n".join([header, moved, moved.replace(",600,", ",500,")]), encoding="utf-8")
@@ -1073,6 +1077,162 @@ class DatabaseIntegrationTests(unittest.TestCase):
         with _ApiServerContext(path) as api:
             fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
         self.assertEqual((fixed.orders_published, fixed.refunds_published, fixed.new_raw_versions), (1, 1, 1))
+        self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
+
+    def _prepare_pending_move(self, *, order_time: str = "2026-10-05T01:00:00Z") -> str:
+        """C5: both lines remain valid, but the CSV move is exactly at the next cutoff."""
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        orders[0]["updated_at"] = order_time
+        line = orders[0]["items"][0]
+        line.update(quantity=1, discount_cents=0)
+        orders[0]["items"].append(dict(line, item_id="NEW", unit_price_cents=800))
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        refunds = self.tmp_dir / "refunds.csv"
+        original = refunds.read_text(encoding="utf-8")
+        move = original.replace("ITM0000001", "NEW").replace("2026-10-02T05:05:00Z", NEXT_TIME.isoformat())
+        refunds.write_text(move, encoding="utf-8")
+        return original
+
+    def test_pending_refund_move_preserves_order_for_incremental_retry(self) -> None:
+        self._prepare_pending_move()
+        after = datetime(2026, 10, 7, tzinfo=timezone.utc)
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            self._assert_replacement_rejected(
+                api, "PENDING_REFUND_MOVE", "refund", "REF000001", NEXT_TIME.isoformat()
+            )
+            with psycopg.connect(self.db_url) as conn:
+                failed = conn.execute("""
+                    SELECT run_id, error_message, new_raw_versions, refunds_pending,
+                           (SELECT count(*) FROM ops.quality_results q WHERE q.run_id = r.run_id)
+                    FROM ops.pipeline_runs r ORDER BY run_id DESC LIMIT 1
+                """).fetchone()
+                self.assertEqual((failed[0], *failed[2:]), (2, 2, 1, 0))
+                for value in ("REF000001", "ORD000001", "ITM0000001", "NEW", "upper >"):
+                    self.assertIn(value, failed[1])
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM raw.records WHERE first_seen_run_id=2"
+                ).fetchone(), (2,))
+            held = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertEqual((held["run_id"], held["db_totals"]["net_sales_cents"]), (1, 4200))
+            self.assertEqual(held["snapshot_status"], "UNKNOWN")
+            retry = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=after)
+            self.assertEqual(retry.window_lower, datetime(2026, 10, 3, tzinfo=timezone.utc))
+            self.assertEqual((retry.orders_published, retry.refunds_published, retry.new_raw_versions), (1, 1, 0))
+            with psycopg.connect(self.db_url) as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT refund_id, item_id, published_run_id FROM stg.refunds"
+                ).fetchall(), [("REF000001", "NEW", retry.run_id)])
+                self.assertEqual(conn.execute("""
+                    SELECT item_id, first_known_run_id FROM raw.item_owners
+                    WHERE order_id='ORD000001' ORDER BY item_id
+                """).fetchall(), [("ITM0000001", 1), ("NEW", retry.run_id)])
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM raw.accepted_versions WHERE published_run_id=%s", (retry.run_id,)
+                ).fetchone(), (2,))
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM ops.quality_results WHERE run_id=%s AND passed", (retry.run_id,)
+                ).fetchone(), (14,))
+            replay = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=after)
+            self.assertEqual((replay.new_raw_versions, replay.orders_published, replay.refunds_published), (0, 0, 0))
+        report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+        self.assertTrue(report["passed"], report["reconciliation_errors"])
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+
+    def test_pending_move_outside_lookback_needs_full_retry_and_survives_sql_failure(self) -> None:
+        self._prepare_pending_move(order_time="2026-10-02T01:00:00Z")
+        after = datetime(2026, 10, 7, tzinfo=timezone.utc)
+        sql_dir = self.tmp_dir / "sql"
+        shutil.copytree(ROOT_DIR / "sql", sql_dir)
+        (sql_dir / "003_quality_checks.sql").write_text("""
+            DO $$ BEGIN
+                IF EXISTS (SELECT FROM stg.refunds WHERE refund_id='REF000001' AND item_id='NEW')
+                   AND EXISTS (SELECT FROM raw.item_owners WHERE item_id='NEW') THEN
+                    RAISE EXCEPTION 'failure after pending move';
+                END IF;
+            END $$;
+        """, encoding="utf-8")
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            self._assert_replacement_rejected(
+                api, "PENDING_REFUND_MOVE", "refund", "REF000001", NEXT_TIME.isoformat(), full=True
+            )
+            self._assert_replacement_rejected(
+                api, "VALIDATION_ERROR", "refund", "REF000001", "NEW not in order", upper_override=after
+            )
+            self._assert_replacement_rejected(
+                api, "PUBLISH_ERROR", "batch", "publish", "failure after pending move",
+                sql_dir=sql_dir, full=True, upper_override=after,
+            )
+            retry = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=after)
+            self.assertEqual((retry.orders_published, retry.refunds_published, retry.new_raw_versions), (1, 1, 0))
+        report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+        self.assertTrue(report["passed"], report["reconciliation_errors"])
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+
+    def test_superseded_pending_move_does_not_reserve_a_refund_version(self) -> None:
+        original = self._prepare_pending_move()
+        path = self.tmp_dir / "refunds.csv"
+        move = path.read_text(encoding="utf-8").splitlines()[1]
+        correction = original.splitlines()[1].replace("2026-10-02T05:05:00Z", "2026-10-06T01:00:00Z")
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            self._assert_failed_sync(api, "PENDING_REFUND_MOVE")
+            # A later correction keeps the original item. Neither future row is payable yet.
+            path.write_text(original + correction + "\n" + move + "\n", encoding="utf-8")
+            result = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((result.orders_published, result.refunds_published, result.refunds_pending), (1, 0, 2))
+            check = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertEqual((check["snapshot_status"], check["db_totals"]["net_sales_cents"]), ("PENDING", 4200))
+            later = run_sync(
+                self.db_url, api.base_url, self.tmp_dir, upper_override=datetime(2026, 10, 7, tzinfo=timezone.utc)
+            )
+            self.assertEqual((later.orders_published, later.refunds_published, later.new_raw_versions), (0, 1, 0))
+        self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
+
+    def test_withdrawn_pending_move_does_not_delete_or_replay_from_raw(self) -> None:
+        original = self._prepare_pending_move()
+        path = self.tmp_dir / "refunds.csv"
+        move = path.read_text(encoding="utf-8")
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            self._assert_failed_sync(api, "PENDING_REFUND_MOVE")
+            path.write_text(original.splitlines()[0] + "\n", encoding="utf-8")
+            result = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual((result.orders_published, result.refunds_published, result.refunds_pending), (1, 0, 0))
+            with psycopg.connect(self.db_url) as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT item_id, amount_cents, published_run_id FROM stg.refunds"
+                ).fetchall(), [("ITM0000001", 600, 1)])
+            # Now the move arrives without a new revision. Full extraction cannot manufacture one.
+            path.write_text(move, encoding="utf-8")
+            self._assert_replacement_rejected(
+                api, "VALIDATION_ERROR", "refund", "REF000001", "newer version of order ORD000001",
+                full=True, upper_override=datetime(2026, 10, 7, tzinfo=timezone.utc),
+            )
+
+    def test_pending_move_holds_independent_order_until_refund_is_corrected(self) -> None:
+        self._prepare_pending_move()
+        path = self.tmp_dir / "orders.json"
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        orders[1].update(updated_at="2026-10-05T02:00:00Z", channel="marketplace")
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        refunds = self.tmp_dir / "refunds.csv"
+        move = refunds.read_text(encoding="utf-8")
+        after = datetime(2026, 10, 7, tzinfo=timezone.utc)
+        with _ApiServerContext(path) as api:
+            self._assert_replacement_rejected(api, "PENDING_REFUND_MOVE", "refund", "REF000001", "NEW")
+            # These observations never reserved the pending timestamp.
+            refunds.write_text(move.replace("ORD000001,NEW", "ORD000002,ITM0000002"), encoding="utf-8")
+            self._assert_replacement_rejected(api, "VALIDATION_ERROR", "refund", "REF000001", "ORD000002")
+            refunds.write_text(move + move.splitlines()[1].replace(",600,", ",550,") + "\n", encoding="utf-8")
+            self._assert_replacement_rejected(api, "VERSION_CONFLICT", "refund", "REF000001", "Version conflict")
+            refunds.write_text(move.replace(",600,", ",801,"), encoding="utf-8")
+            self._assert_replacement_rejected(
+                api, "VALIDATION_ERROR", "order_item", "NEW", "Over-refund", upper_override=after
+            )
+            refunds.write_text(move, encoding="utf-8")
+            retry = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=after)
+            self.assertEqual((retry.orders_published, retry.refunds_published, retry.new_raw_versions), (2, 1, 0))
         self.assertTrue(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
 
     def test_replacement_sql_failure_rolls_back_and_retries_existing_raw(self) -> None:

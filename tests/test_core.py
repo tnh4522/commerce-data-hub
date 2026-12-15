@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from commerce_hub.__main__ import main
 from commerce_hub.core import (
+    PendingRefundMove,
     ValidationError,
     VersionConflictError,
     compute_reference_metrics,
@@ -23,6 +24,7 @@ from commerce_hub.core import (
     require_int,
     select_latest_orders,
     select_latest_refunds,
+    validate_pending_refund_moves,
 )
 from scripts import benchmark
 
@@ -53,6 +55,50 @@ class CheckCommandTests(unittest.TestCase):
             command = run.call_args.args[-2]
             for flag in ("--json", "--acceptance", "--require-current"):
                 self.assertIn(flag, command)
+
+
+class PendingMoveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        order = json.loads((FIXTURES_DIR / "three_orders_orders.json").read_text(encoding="utf-8"))[0]
+        line = order["items"][0]
+        line.update(quantity=1, discount_cents=0)
+        order["items"].append(dict(line, item_id="NEW", unit_price_cents=800))
+        self.order = normalize_order(order)
+        with (FIXTURES_DIR / "three_orders_refunds.csv").open(encoding="utf-8") as fh:
+            self.row = next(csv.DictReader(fh))
+        self.current = normalize_refund(self.row)
+        self.move = normalize_refund(dict(self.row, item_id="NEW", updated_at="2026-10-06T00:00:00Z"))
+
+    def test_retry_time_covers_all_moves_in_any_csv_order(self) -> None:
+        second = normalize_refund(dict(self.row, refund_id="SECOND", amount_cents="100"))
+        later = normalize_refund(dict(second.raw_payload, item_id="NEW", updated_at="2026-10-07T08:00:00+07:00"))
+        eligible = {r.refund_id: r for r in (self.current, second)}
+        for rows in permutations([later, self.move, self.move]):
+            with self.assertRaises(PendingRefundMove) as caught:
+                validate_pending_refund_moves([self.order], eligible, list(rows))
+            self.assertEqual(caught.exception.entity_id, "SECOND")
+            self.assertIn("Pending refund moves: 2", str(caught.exception))
+            self.assertIn("upper > 2026-10-07T01:00:00+00:00", str(caught.exception))
+
+    def test_only_a_move_needing_this_revision_holds_the_batch(self) -> None:
+        current = {self.current.refund_id: self.current}
+        validate_pending_refund_moves([], current, [self.move])
+        validate_pending_refund_moves([self.order], {}, [self.move])
+        absent = normalize_refund(dict(self.move.raw_payload, item_id="FUTURE"))
+        validate_pending_refund_moves([self.order], current, [absent])
+        # Compare against the version about to be published, even when its
+        # line differs from the one in staging before this batch.
+        future = normalize_refund(dict(self.move.raw_payload, amount_cents="500", updated_at="2026-10-07T00:00:00Z"))
+        validate_pending_refund_moves([self.order], {self.move.refund_id: self.move}, [future])
+
+    def test_conflict_at_newest_pending_time_is_independent_of_csv_order(self) -> None:
+        conflict = normalize_refund(dict(self.move.raw_payload, item_id=self.current.item_id))
+        correction = normalize_refund(dict(self.row, updated_at="2026-10-07T00:00:00Z"))
+        current = {self.current.refund_id: self.current}
+        for rows in permutations([self.move, conflict]):
+            with self.assertRaises(VersionConflictError):
+                validate_pending_refund_moves([self.order], current, list(rows))
+            validate_pending_refund_moves([self.order], current, [*rows, correction])
 
 
 class CoreContractTests(unittest.TestCase):
