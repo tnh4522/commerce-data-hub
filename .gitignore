@@ -7,5 +7,6 @@ venv/
 data/
 .env
 *.log
+Commerce-Data-Hub-Implementation.md
 *.dump
 /measurements.csv

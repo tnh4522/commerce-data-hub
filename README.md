@@ -1,110 +1,110 @@
 # Commerce Data Hub & Sales Dashboard
 
-Pipeline dữ liệu tích hợp (Orders API + Refunds CSV -> PostgreSQL 17 -> Metabase) với cơ chế lưu lịch sử phiên bản thô (`raw`), chuẩn hóa/kiểm định hợp đồng dữ liệu, công bố nguyên tử (`stg`), 14 SQL quality checks (`ops`), và các lớp báo cáo tách biệt **Event-Day** và **Paid-Order Cohort** (`mart`).
+An integrated data pipeline (Orders API + Refunds CSV -> PostgreSQL 17 -> Metabase) featuring raw version history (`raw`), data-contract normalization and validation, atomic staging publication (`stg`), 14 SQL quality checks (`ops`), and reporting layers that separate **Event-Day** and **Paid-Order Cohort** views (`mart`).
 
-**[Video demo mốc 20, 53 giây (MP4)](docs/demo/commerce-data-hub.mp4)** · [Ba trang Metabase và case study](docs/CASE_STUDY_EN.md) · [Kết quả và cách đo lại](docs/BENCHMARK.md)
+**[Milestone 20 demo video, 53 seconds (MP4)](docs/demo/commerce-data-hub.mp4)** · [Three Metabase pages and case study](docs/CASE_STUDY_EN.md) · [Benchmark results and reproduction](docs/BENCHMARK.md)
 
-Với 10.000 đơn giả lập, chạy lại cùng nguồn tạo **0 phiên bản raw mới**. Năm khoản hoàn đến muộn làm doanh số ròng giảm **198,50 USD**. Khi lô tiếp theo bị từ chối, dashboard vẫn hiển thị số liệu của lần công bố thành công gần nhất.
+With 10,000 synthetic orders, rerunning the same source produces **0 new raw versions**. Five late refunds reduce net sales by **USD 198.50**. When a subsequent batch is rejected, the dashboard continues to display numbers from the most recent successful publication.
 
-Trước khi chạy `sync` trên database cũ, hãy [sao lưu và thử nâng cấp lịch sử công bố](docs/ACCEPTED_HISTORY.md). Lượt đồng bộ đầu tiên tự áp dụng migration 004. Từ đó, pipeline phát hiện xung đột với phiên bản đã công bố và giữ chủ của cả những dòng hàng đã bị xóa khỏi đơn.
+Before running `sync` on an existing database, [back up and test the accepted-history upgrade](docs/ACCEPTED_HISTORY.md). The first sync automatically applies migration 004. From then on, the pipeline detects conflicts against published versions and preserves item ownership even for line items removed from an order.
 
-## Cấu trúc mã nguồn
+## Source Code Structure
 
-1. `commerce_hub/generate.py`: Sinh dữ liệu synthetic (10.000 đơn hàng, kênh `web`/`marketplace`, `USD`), `refunds.csv`, `manifest.json` và tiện ích thêm late refund.
-2. `commerce_hub/core.py`: Hợp đồng dữ liệu, chuẩn hóa UTC/cents, kiểm tra xung đột phiên bản và bộ tính toán đối soát độc lập bằng Python.
-3. `commerce_hub/mock_api.py` & `commerce_hub/http_client.py`: Mock Orders API (chuẩn hóa snapshot bất biến, phân trang keyset `(updated_at, order_id)`) và HTTP client có retry hữu hạn (tối đa 4 lần với exponential backoff + jitter, tôn trọng `Retry-After`).
-4. `sql/001_schema.sql` định nghĩa các schema và ràng buộc. [SQL 007](sql/007_dashboard_access.sql) giới hạn `hub_reader` ở năm view tổng hợp và cấp quyền đối soát riêng cho `hub_checker`.
-5. `commerce_hub/pipeline.py`: Advisory lock, lưu `raw.records` không ghi đè `first_seen_run_id`, kiểm định và công bố trong một transaction cùng `ops.checkpoints`.
-6. `sql/002_marts.sql` & `sql/003_quality_checks.sql`: Các view tổng hợp không nhân bản số tiền và 14 bài kiểm tra chất lượng SQL.
-7. `dashboard/` gồm 6 truy vấn SQL và [script dựng dashboard](dashboard/provision.py) với 14 thẻ trên 3 trang Metabase.
-8. `fixtures/` & `scenarios/`: Bộ fixture 3 đơn hàng kiểm tra tay và các kịch bản lỗi (`over_refund.csv`, `orphan_refund.csv`, `version_conflict_orders.json`).
-9. `tests/` gồm kiểm thử nghiệp vụ, HTTP, sinh và bảo vệ tệp, cùng bộ tích hợp PostgreSQL và kiểm tra từ chối reset.
+1. `commerce_hub/generate.py`: Synthetic dataset generator (10,000 orders, `web`/`marketplace` channels, `USD`), `refunds.csv`, `manifest.json`, and a utility for appending late refunds.
+2. `commerce_hub/core.py`: Data contract, UTC/cents normalization, version-conflict detection, and an independent Python reconciliation calculator.
+3. `commerce_hub/mock_api.py` & `commerce_hub/http_client.py`: Mock Orders API (immutable snapshot validation, keyset pagination on `(updated_at, order_id)`) and an HTTP client with bounded retries (up to 4 attempts with exponential backoff + jitter, respecting `Retry-After`).
+4. `sql/001_schema.sql` defines the schemas and constraints. [SQL 007](sql/007_dashboard_access.sql) restricts `hub_reader` to five aggregate views and grants separate reconciliation read access to `hub_checker`.
+5. `commerce_hub/pipeline.py`: Advisory lock, inserting into `raw.records` without overwriting `first_seen_run_id`, validation, and atomic publication in one transaction alongside `ops.checkpoints`.
+6. `sql/002_marts.sql` & `sql/003_quality_checks.sql`: Aggregate views that prevent amount duplication and 14 SQL data-quality checks.
+7. `dashboard/` contains 6 SQL queries and a [dashboard provisioning script](dashboard/provision.py) creating 14 cards across 3 Metabase tabs.
+8. `fixtures/` & `scenarios/`: A 3-order hand-check fixture and failure scenarios (`over_refund.csv`, `orphan_refund.csv`, `version_conflict_orders.json`).
+9. `tests/` contains business-logic, HTTP, generator, and file-safety unit tests, plus PostgreSQL integration tests and a reset-guard check.
 
-## Demo biệt lập trên PowerShell 7
+## Isolated Demo on PowerShell 7
 
-Từ thư mục gốc, dùng Docker Compose hỗ trợ `!reset` và `!override`. Lệnh sau chạy tự động, kể cả khi các cổng 5432, 8080 và 3000 đang được dùng.
+From the repository root, use Docker Compose with `!reset` and `!override` support. The command below runs automatically even when ports 5432, 8080, and 3000 are already in use.
 
 ```powershell
 pwsh -NoProfile -File ./scripts/demo.ps1
 ```
 
-Thêm `-Recovery` để [diễn tập phục hồi từ bản sao](docs/RECOVERY.md) sau bước khởi động lại. Script kiểm tra bản sao hỏng, khôi phục hai database và bộ nguồn vào dự án thứ hai, rồi đối chiếu lịch sử, số cent và 14 thẻ qua API. Chế độ này chạy tự động và không dùng chung với `-Interactive`.
+Add `-Recovery` to run the [backup and restore rehearsal](docs/RECOVERY.md) after the service-restart step. The script tests a corrupted backup, restores both databases and the source files into a second project, and verifies history, cent totals, and all 14 cards via the API. This mode runs non-interactively and cannot be combined with `-Interactive`.
 
-[Script](scripts/demo.ps1) tạo thư mục tạm, cấu hình từ `.env.example`, dữ liệu mẫu, tên dự án Compose và volume riêng. PostgreSQL và mock API chỉ dùng mạng nội bộ. Docker cấp cổng Metabase trên `127.0.0.1`. Python chạy bên trong container. Chế độ mặc định tạo tài khoản quản trị dùng một lần trên Metabase trống và chạy [kiểm thử API](tests/metabase_demo.py) qua `hub_reader`. Script dựng dashboard hai lần, kiểm tra ba lựa chọn kênh và ngày trống trên fixture ba đơn, rồi kiểm tra cùng dashboard với 10.000 đơn.
+The [script](scripts/demo.ps1) creates a temporary directory, configuration from `.env.example`, sample data, an isolated Compose project name, and dedicated volumes. PostgreSQL and the mock API communicate only on an internal network. Docker publishes the Metabase port on `127.0.0.1`. Python runs inside a container. Default mode creates a disposable admin account on a fresh Metabase instance and runs the [API test suite](tests/metabase_demo.py) through `hub_reader`. The script provisions the dashboard twice, checks all three channel options and an empty date range on the 3-order fixture, and then checks the same dashboard against 10,000 orders.
 
-Sau khi nạp, chạy lại và thêm 5 khoản hoàn, lô lỗi ở lượt 4 phải giữ nguyên lượt 3 với cùng `upper` và 86.250.150 cent. Dùng lại CSV hợp lệ sẽ công bố lượt 5. Script dừng, khởi động lại các dịch vụ và đọc lại dashboard mà không dựng lại. Xem [quy trình bàn giao và phục hồi](docs/METABASE_HANDOFF.md). Bài kiểm thử Metabase chạy theo yêu cầu để giữ hai job CI trên mỗi PR.
+After loading, rerunning, and adding 5 refunds, the invalid batch in run 4 must preserve run 3 with the same `upper` cutoff and 86,250,150 cents. Restoring the valid CSV publishes run 5. The script stops and restarts the services and re-queries the dashboard without reprovisioning. See the [handoff and recovery guide](docs/METABASE_HANDOFF.md). The Metabase test runs on demand to keep the two PR CI jobs lightweight.
 
-Thêm `-Interactive` để chuyển sang chế độ thủ công, dừng sau từng bước và xem dashboard. Chế độ này bỏ qua bộ kiểm tra API tự động. Đợi Metabase khởi động tại URL được in ra, tạo tài khoản tạm rồi làm theo lời nhắc để dựng dashboard. Khi kết thúc hoặc gặp lỗi, script dọn dự án vừa tạo, bao gồm dữ liệu Metabase tạm. Nếu bị tắt cưỡng bức, xem tên `hubdemo…` và đường dẫn ở dòng đầu. Chỉ trong thư mục tạm tương ứng, xác nhận đúng dự án với `docker compose -p <tên> -f docker-compose.yml -f scripts/benchmark.compose.yml -f demo.yml ps` trước khi thay `ps` bằng `--profile tools down --volumes --rmi local`. Không chạy lệnh dọn từ thư mục làm việc chính.
+Add `-Interactive` for manual mode, pausing after each step so you can inspect the dashboard. This mode skips the automated API checks. Wait for Metabase to start at the printed URL, create a temporary admin account, and follow the prompts to provision the dashboard. On completion or failure, the script cleans up the created project, including temporary Metabase data. If forcefully terminated, inspect the `hubdemo…` project name and path printed on the first line. Only inside that temporary directory, verify the project with `docker compose -p <name> -f docker-compose.yml -f scripts/benchmark.compose.yml -f demo.yml ps` before replacing `ps` with `--profile tools down --volumes --rmi local`. Do not run cleanup commands from the main working directory.
 
-## Chạy nhanh trên máy sạch
+## Quickstart on a Clean Machine
 
-Dùng Python 3.12 và Docker Compose trong một checkout mới, với tên dự án Compose riêng và các cổng 5432, 8080, 3000 còn trống. Các lệnh dưới đây tạo `.env` và ghi dữ liệu mẫu vào `data/`. Nếu đã có cấu hình hoặc dữ liệu riêng, hãy giữ nguyên chúng và dùng thư mục khác cho demo.
+Use Python 3.12 and Docker Compose in a fresh checkout with a dedicated Compose project name and free ports 5432, 8080, and 3000. The commands below create `.env` and write sample data into `data/`. If you already have your own configuration or data, keep them intact and use a separate directory for the demo.
 
-Compose mặc định chỉ mở ba cổng trên `127.0.0.1`. Các giá trị trong `.env.example` dùng cho demo cục bộ. [Danh sách tệp cho phép khi build](.dockerignore) loại dữ liệu phát sinh, `.env`, bản sao lưu và log khỏi ngữ cảnh build.
+Compose exposes the three ports only on `127.0.0.1` by default. Values in `.env.example` are intended for the local demo. The [Docker build allowlist](.dockerignore) excludes generated data, `.env`, backups, and logs from the build context.
 
-### 1. Sinh dữ liệu 10.000 đơn hàng
+### 1. Generate 10,000 Synthetic Orders
 
 ```bash
 python -m commerce_hub generate --data-dir data --orders 10000 --seed 20261213
 ```
 
-`generate` từ chối nếu đã có bất kỳ tệp đích nào trong ba tệp `orders.json`, `refunds.csv`, `manifest.json`. Có thể dùng `--data-dir data-new` để tạo bộ khác. Compose thủ công vẫn đọc `./data`. Bộ sinh kiểm tra lại các tệp tạm rồi tạo liên kết cứng để tránh ghi đè ngay cả khi có tệp mới xuất hiện giữa chừng. Dùng hệ thống tệp hỗ trợ hard link.
+`generate` refuses to run if any of the three target files (`orders.json`, `refunds.csv`, `manifest.json`) already exist. You can pass `--data-dir data-new` to create another dataset. Manual Compose runs still read `./data`. The generator re-checks staged temporary files and uses hard links to prevent overwriting even if a competing file appears mid-run. Use a filesystem that supports hard links.
 
-### 2. Khởi động PostgreSQL 17, Mock API và Metabase
+### 2. Start PostgreSQL 17, Mock API, and Metabase
 
 ```bash
 python -c "from pathlib import Path; Path('.env').open('xb').write(Path('.env.example').read_bytes())"
 ```
 
-Đặt `READER_PASSWORD` trong `.env` trước khi tạo volume PostgreSQL mới. Compose dùng giá trị này để tạo tài khoản đọc `hub_reader` và cấu hình kết nối Metabase.
+Set `READER_PASSWORD` in `.env` before initializing a new PostgreSQL volume. Compose uses this value to create the `hub_reader` role and configure the Metabase connection.
 
-**Nâng cấp từ mốc 19 trở về trước.** Đọc [hướng dẫn chuyển quyền BI](docs/METABASE_HANDOFF.md#chuyển-quyền-bi) trước lần đồng bộ đầu tiên. `sync` áp dụng SQL 007 và thu hồi quyền cũ. Các thẻ lưu SQL cũ cần được cập nhật bằng `dashboard/provision.py` trong cùng đợt chuyển đổi. Dùng tài khoản pipeline hoặc tài khoản được cấp `hub_checker` để chạy `check`. Chỉ tài khoản pipeline ghi được kết quả với `--record`.
+**Upgrading from milestone 19 or earlier.** Read the [BI role cutover guide](docs/METABASE_HANDOFF.md#bi-role-cutover) before the first sync. `sync` applies SQL 007 and revokes legacy privileges. Existing saved SQL cards must be refreshed via `dashboard/provision.py` in the same cutover window. Use the pipeline role or a role granted `hub_checker` to run `check`. Only the pipeline role can record results with `--record`.
 
 ```bash
 docker compose up -d --build --wait postgres mock-api
 ```
 
-*(Tùy chọn: chạy thêm Metabase UI trên cổng `3000`)*
+*(Optional: also start the Metabase UI on port `3000`)*
 
 ```bash
 docker compose up -d metabase
 ```
 
-### 3. Chạy đồng bộ lần đầu và đối soát
+### 3. Run Initial Sync and Reconciliation
 
 ```bash
 docker compose run --rm --build pipeline python -m commerce_hub sync --full
 docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
-| Lệnh | Phạm vi kiểm tra |
+| Command | Check scope |
 |---|---|
-| `check --acceptance` | Nghiệm thu 10.000 đơn đã công bố. Cần đủ `orders.json`, `refunds.csv`, `manifest.json` và mọi trường do bộ sinh dữ liệu ghi vào manifest. |
-| `check` | Chạy 14 phép kiểm SQL và chẩn đoán ID lệch. Mặc định coi cặp tệp nguồn là snapshot đầy đủ để đối soát manifest và các mart. |
-| `check --changes` | Đối chiếu riêng các ID có mặt trong tệp thay đổi. Trạng thái toàn nguồn là `UNKNOWN`. |
-| `check --json` | Xuất kết quả máy đọc được. Lệnh `sync` cũng hỗ trợ `--json`. |
-| `check --require-current` | Yêu cầu đủ hai nguồn, lịch sử đã kiểm và snapshot `CURRENT`. Có thể kết hợp với `--acceptance`. Không dùng chung với `--changes` hoặc `--sql-only`. |
-| `check --record` | Ghi thêm một bản tóm tắt vào `ops.reconciliation_runs` sau khi kiểm tra. Cần quyền ghi và migration 005. |
-| `check --sql-only` | Kiểm tra SQL và đọc tổng số liệu trong PostgreSQL, bỏ qua tệp cục bộ. |
+| `check --acceptance` | Accepts the published 10,000-order dataset. Requires `orders.json`, `refunds.csv`, `manifest.json`, and all fields written by the generator into the manifest. |
+| `check` | Runs all 14 SQL checks and diagnoses mismatched IDs. By default treats the source file pair as a full snapshot to reconcile the manifest and marts. |
+| `check --changes` | Reconciles only IDs present in delta files. Overall source status is reported as `UNKNOWN`. |
+| `check --json` | Emits machine-readable output. `sync` also supports `--json`. |
+| `check --require-current` | Requires both sources, verified history, and a `CURRENT` snapshot. Can be combined with `--acceptance`. Cannot be combined with `--changes` or `--sql-only`. |
+| `check --record` | Appends a summary row to `ops.reconciliation_runs` after checking. Requires write access and migration 005. |
+| `check --sql-only` | Runs SQL checks and reads aggregate totals inside PostgreSQL, skipping local source files. |
 
-Với `--data-dir`, trỏ tới bản sao ổn định của nguồn dùng cho lần đồng bộ cần kiểm tra. Lệnh đối chiếu mọi phiên bản đủ điều kiện với lịch sử công bố trước khi so bản mới nhất với staging và kiểm tra số liệu theo ngày Việt Nam, kênh, tiền tệ và SKU. Xem `history_status` và `history_issues` trong JSON khi KPI khớp nhưng lịch sử xung đột. Phiên đối soát thiếu quyền đọc raw sẽ thấy `UNKNOWN`. Tài khoản BI chỉ được xem báo cáo. Dùng tài khoản pipeline hoặc nhóm `hub_checker` khi nghiệm thu.
+With `--data-dir`, point to a stable copy of the sources used for the sync under inspection. The command verifies all eligible versions against accepted history before comparing the latest eligible version to staging and checking amounts by Vietnam date, channel, currency, and SKU. Inspect `history_status` and `history_issues` in the JSON output when KPIs match but history conflicts exist. A reconciliation session without raw read privileges reports `UNKNOWN`. BI accounts may only query aggregate views; use the pipeline role or `hub_checker` for acceptance verification.
 
-Lệnh đọc checkpoint và các báo cáo trong cùng một giao dịch chỉ đọc. Mốc `upper` thuộc `run_id` công bố thành công gần nhất. Chỉ các phiên bản có `updated_at < upper` được tính vào báo cáo. Manifest mô tả toàn bộ tệp nguồn, kể cả các dòng chờ lượt sau. Xem [quy tắc tính KPI](docs/KPI_DEFINITIONS.md).
+The command reads the checkpoint and reporting views within a single read-only transaction. `upper` belongs to the latest successful publishing `run_id`. Only versions with `updated_at < upper` are included in reports. The manifest describes the entire source files, including rows pending for a future run. See [KPI definitions](docs/KPI_DEFINITIONS.md).
 
-Nếu thấy `checkpoint=PASS snapshot=PENDING`, hãy đợi mốc chốt vượt thời gian của bản đang chờ rồi chạy lại `sync`. Với đơn bị bỏ sót ngoài cửa sổ 48 giờ, dùng `sync --full` sau khi kiểm tra nguồn. Xem [cách đọc kết quả, đọc bù và tra lịch sử đối soát](docs/RECONCILIATION.md).
+If you see `checkpoint=PASS snapshot=PENDING`, wait until the cutoff passes the pending record timestamps and rerun `sync`. For orders missed outside the 48-hour window, run `sync --full` after verifying the source. See [reading results, backfilling, and inspecting reconciliation history](docs/RECONCILIATION.md).
 
-Để theo dõi từng bước trên dashboard, [dựng Metabase](#thiết-lập-dashboard-trên-metabase) ngay sau lần nạp đầu, giữ bộ lọc mặc định và làm mới trang sau mỗi lượt.
+To track each step on the dashboard, [set up Metabase](#metabase-dashboard-setup) right after the initial load, keep the default filters, and refresh the page after each run.
 
-### 4. Kiểm tra Idempotency và Late-Arriving Refunds
+### 4. Verify Idempotency and Late-Arriving Refunds
 
-Chạy lại `sync` — số đơn/refund và tổng tiền không đổi (`new_raw=0`):
+Rerun `sync` — order/refund counts and totals remain unchanged (`new_raw=0`):
 
 ```bash
 docker compose run --rm pipeline python -m commerce_hub sync
 docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
-Thêm late refund và chạy incremental sync:
+Append late refunds and run an incremental sync:
 
 ```bash
 python -m commerce_hub add-late-refunds --data-dir data --count 5 --seed 9999
@@ -113,90 +113,90 @@ docker compose run --rm pipeline python -m commerce_hub sync
 docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
-Chờ hai giây để `upper` vượt qua giây ghi refund. Kiểm tra `published(orders=0, refunds=5)` và `"net_sales_cents": 86250150` trong kết quả. Nếu mới thấy `new_raw=5` nhưng chưa công bố, kiểm tra đồng hồ máy và container rồi chỉ chạy lại `sync` và `check --acceptance`. Đừng thêm 5 dòng lần nữa.
+Wait two seconds so `upper` advances past the refund write second. Verify `published(orders=0, refunds=5)` and `"net_sales_cents": 86250150` in the output. If you see `new_raw=5` with nothing published yet, check host and container clocks and rerun only `sync` and `check --acceptance`. Do not append another 5 rows.
 
-### 5. Thử kịch bản dữ liệu lỗi (Quarantine & Rollback)
+### 5. Test the Invalid-Data Scenario (Quarantine & Rollback)
 
 ```bash
 docker compose run --rm pipeline python -m commerce_hub sync --refunds-csv /app/scenarios/over_refund.csv
 ```
 
-Lệnh trên trả mã 1, ghi lỗi vào `ops.quarantine` và đánh dấu lượt chạy là `failed` trong `ops.pipeline_runs`. Với seed `20261213`, đơn `ORD000001` đang chờ thanh toán nên pipeline từ chối khoản hoàn trước khi kiểm tra số tiền. Với fixture ba đơn, cùng tệp này kích hoạt lỗi hoàn vượt mức.
+This command exits with code 1, logs the error to `ops.quarantine`, and marks the attempt `failed` in `ops.pipeline_runs`. With seed `20261213`, order `ORD000001` is pending payment, so the pipeline rejects the refund before the amount check. On the 3-order fixture, the same file triggers an over-refund error.
 
-Chạy riêng lệnh sau và so sánh dòng `Published run_id` cùng mốc `upper` với bước 4. Cả hai phải giữ nguyên. Trên database mới theo đúng trình tự demo, lượt 4 thất bại và lượt 3 vẫn là lượt được công bố.
+Run the next command separately and compare `Published run_id` and `upper` with step 4. Both must stay unchanged. On a fresh database following the demo sequence, run 4 fails and run 3 remains the published run.
 
 ```bash
 docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
-### 6. Khôi phục sau khi đồng bộ gặp lỗi
+### 6. Recover After a Failed Sync
 
-Trong demo, đường dẫn CSV lỗi chỉ áp dụng cho một lần chạy. Bỏ tham số `--refunds-csv` để sử dụng lại tệp đã đối soát. Trên nguồn thật, xác minh bản sửa trước khi chạy lại.
+In the demo, the invalid CSV path overrides only that single invocation. Omit `--refunds-csv` to resume using the verified file. On real sources, verify the upstream fix before rerunning.
 
 ```bash
 docker compose run --rm pipeline python -m commerce_hub sync
 docker compose run --rm pipeline python -m commerce_hub check --acceptance --record
 ```
 
-Xác nhận `run_id=5`, `snapshot=CURRENT` và doanh số ròng vẫn là 86.250.150 cent. Lỗi ở lượt 4 còn trong lịch sử.
+Confirm `run_id=5`, `snapshot=CURRENT`, and net sales remaining at 86,250,150 cents. The run 4 failure remains in the run history.
 
-**Khi ghi tệp bị gián đoạn.** `add-late-refunds` kiểm tra các chỉ số trong manifest cũ và bản mới trước khi thay CSV rồi thay manifest. Đây là hai thao tác riêng. Nếu bước thứ hai lỗi, công cụ khôi phục CSV cũ. Trong khi còn `.commerce-hub-write`, các lệnh ghi tiếp theo và bước đọc CSV sẽ từ chối chạy.
+**When a file write is interrupted.** `add-late-refunds` validates the metrics in the old and new manifests before replacing the CSV and then replacing the manifest. Those are two separate operations. If the second step fails, the tool restores the prior CSV. While `.commerce-hub-write` exists, subsequent writes and CSV reads refuse to run.
 
-1. Xác nhận không còn tiến trình ghi, tạm dừng đồng bộ và sao lưu nguyên thư mục, kể cả tệp ẩn.
-2. Nếu cả hai bản cũ trong `.commerce-hub-write/previous/` còn đầy đủ, lấy chúng cùng `orders.json` gốc sang thư mục trống để kiểm tra. Khi khởi tạo mới bị ngắt hoặc bản sao chưa đủ, tạo bộ mẫu ở thư mục mới hoặc dùng bản sao lưu đã biết. Không ghép CSV và manifest khác lượt.
-3. Chỉ đưa bộ đã đối chiếu vào sử dụng sau khi xử lý thư mục ghi dở. Nếu thay snapshot đơn hàng, khởi động lại mock API. Chạy `sync` rồi `check --acceptance` cho bộ 10.000 đơn. Kiểm tra các ID hoàn trước khi thêm lại để tránh nhân đôi.
+1. Confirm no writer process is still running, pause syncs, and back up the entire directory including hidden files.
+2. If both prior files in `.commerce-hub-write/previous/` are intact, copy them along with the original `orders.json` into an empty directory for verification. If initial generation was interrupted or backups are incomplete, generate a fresh dataset in a new directory or restore from a known backup. Never mix a CSV and manifest from different runs.
+3. Only put the reconciled dataset back into service after resolving the interrupted write directory. If the orders snapshot changed, restart the mock API. Run `sync` followed by `check --acceptance` for the 10,000-order set. Check existing refund IDs before re-appending to avoid duplicates.
 
-**Kiểm tra snapshot trước khi phân trang.** Mock API đọc toàn bộ `data/orders.json` một lần khi khởi động. Mỗi `order_id` chỉ được có một dòng hiện hành trong tệp, kể cả khi các dòng thuộc hai cửa sổ đồng bộ khác nhau. API sắp xếp và client kiểm tra thứ tự theo `(updated_at quy về UTC, order_id bỏ khoảng trắng hai đầu)`. Timestamp phải có múi giờ. Việc chuẩn hóa khóa giữ nguyên nội dung gốc để tính hash.
+**Validating the order snapshot before pagination.** The mock API reads the full `data/orders.json` file once at startup. Each `order_id` may appear only once as a current row in the file, even if rows belong to different sync windows. The API sorts and the client verifies ordering by `(updated_at normalized to UTC, order_id stripped of leading/trailing whitespace)`. Timestamps must include a timezone offset. Key normalization preserves the raw payload for hashing.
 
-Nếu thiếu tệp, cả `/health` và `/orders` trả HTTP 503. Nếu snapshot vi phạm quy tắc dưới đây, `/health` trả 503 và `/orders` trả 422 ngay từ trang đầu. Dùng `curl -i http://localhost:8080/health` để xem `code`, `field` và `order_id` (có thể là `null`).
+If the file is missing, both `/health` and `/orders` return HTTP 503. If the snapshot violates the rules below, `/health` returns 503 and `/orders` returns 422 on the first page. Run `curl -i http://localhost:8080/health` to inspect `code`, `field`, and `order_id` (which may be `null`).
 
-| Mã lỗi snapshot | Nguyên nhân |
+| Snapshot error code | Cause |
 |---|---|
-| `INVALID_SNAPSHOT` | JSON lỗi, cấu trúc mảng hoặc dòng sai, ID không phải chuỗi có nội dung, hoặc `updated_at` không hợp lệ. |
-| `DUPLICATE_ORDER_ID` | ID lặp với nội dung giống nhau hoặc với hai thời điểm cập nhật khác nhau. |
-| `VERSION_CONFLICT` | Cùng ID và cùng thời điểm UTC nhưng hash của hai payload gốc khác nhau. |
+| `INVALID_SNAPSHOT` | Malformed JSON, invalid array or row shape, non-string/empty ID, or invalid `updated_at`. |
+| `DUPLICATE_ORDER_ID` | Duplicate ID with identical content or with two different update timestamps. |
+| `VERSION_CONFLICT` | Same ID and same UTC timestamp with different raw payload hashes. |
 
-Khởi động mock API chưa tạo lượt đồng bộ. Nếu `sync` đã tạo lượt và nhận lỗi 422 nêu trên, tra mã lỗi trong `ops.quarantine`. Cách ly tệp lỗi, đối chiếu với nguồn để giữ đúng một bản hiện hành cho mỗi ID, rồi chạy `docker compose restart mock-api`. Khi `/health` trả 200, chạy `sync` rồi `check`. Dùng `sync --full` nếu cần đọc lại các đơn cũ hơn cửa sổ 48 giờ. Với API bên ngoài, client kiểm tra các trang nhận được. Để phát hiện dòng bị nhà cung cấp bỏ qua, cần thêm tổng số dòng hoặc bằng chứng đối chiếu snapshot từ nguồn.
+Starting the mock API alone does not create a sync run. If `sync` created a run and received HTTP 422 as above, inspect the error code in `ops.quarantine`. Quarantine the bad file, reconcile with the upstream source to keep exactly one current row per ID, and run `docker compose restart mock-api`. Once `/health` returns 200, run `sync` and `check`. Use `sync --full` if you need to reread orders older than the 48-hour lookback window. Against an external API, the client checks every page received; detecting rows omitted by a provider requires an independent row count or snapshot proof from the source.
 
-Mỗi lần đồng bộ đọc lại `refunds.csv`. Tệp cần có đủ tám cột như [CSV mẫu](fixtures/three_orders_refunds.csv), mỗi cột xuất hiện đúng một lần. Tệp chỉ có tiêu đề hợp lệ và snapshot đơn hàng `[]` đều được chấp nhận. Nếu thiếu CSV hoặc sai cấu trúc, hãy sửa nguồn rồi chạy lại `sync`.
+Every sync rereads `refunds.csv`. The file must have the exact eight columns shown in the [sample CSV](fixtures/three_orders_refunds.csv), each appearing once. A header-only CSV and an empty `[]` orders snapshot are both valid. If the CSV is missing or malformed, fix the source and rerun `sync`.
 
-**Trước khi nâng cấp volume đã có dữ liệu**, dùng phiên chỉ đọc của tài khoản pipeline để thống kê đơn vi phạm thứ tự thời gian. Lệnh dưới đây dùng cấu hình Compose mặc định.
+**Before upgrading an existing volume**, use a read-only session with the pipeline role to count orders violating timestamp ordering. The command below uses the default Compose configuration.
 
 ```bash
 docker compose exec -T -e PGOPTIONS="-c default_transaction_read_only=on" postgres psql -X -U hub_admin -d commerce -c "SELECT COUNT(*) AS bad_timestamps FROM stg.orders WHERE updated_at < created_at OR updated_at < paid_at"
 ```
 
-Nếu có dòng vi phạm, đối chiếu với nguồn và yêu cầu bản sửa có `updated_at` mới hơn. Với đơn đã thanh toán, cần `created_at <= paid_at <= updated_at`. Pipeline không tự sửa ngày hoặc thay đổi ràng buộc trên bảng cũ.
+If any rows violate the rule, reconcile with the source and request corrected payloads with a newer `updated_at`. Paid orders require `created_at <= paid_at <= updated_at`. The pipeline does not rewrite timestamps or alter constraints on legacy tables automatically.
 
-| Mã lỗi khi đồng bộ | Cách kiểm tra và phục hồi |
+| Sync error code | Inspection and recovery |
 |---|---|
-| `PUBLICATION_ERROR` | Dừng ghi. Kiểm tra [điểm công bố](docs/RECONCILIATION.md#xác-minh-điểm-công-bố-trước-khi-đọc-bù) và bản sao đã xác minh trước khi đọc bù. Cả `sync` và `sync --full` đều dừng trước khi đọc nguồn. |
-| `WINDOW_ERROR` | So sánh `upper` và `last_successful_upper` trong log, kiểm tra đồng hồ trước khi chạy lại. Cả nạp đủ và tăng dần đều từ chối mốc lùi. Có thể chạy lại cùng giây. |
-| `VALIDATION_ERROR` | Tra ID và trường lỗi trong `ops.quarantine`. Ví dụ, sửa giá trị `--5` ở cột `amount_cents` theo chứng từ hoàn tiền rồi chạy lại. |
-| `EXTRACT_ERROR` | Kiểm tra nguồn và phân trang. API phải trả đơn trong `[lower, upper)`, tăng nghiêm ngặt theo `(updated_at, order_id)` xuyên suốt các trang. Mỗi trang có `next_cursor` dạng chuỗi không rỗng hoặc `null` cho trang cuối. |
-| `QUALITY_CONTRACT_ERROR` | So khớp [truy vấn SQL](sql/003_quality_checks.sql) với [bộ tên v1](commerce_hub/quality.py). Cả `sync` và `check` yêu cầu đủ 14 tên duy nhất, mô tả hợp lệ và `passed` đúng khi số lỗi bằng 0. |
-| `QUALITY_CHECK_FAILED` | Bộ kết quả hợp lệ nhưng dữ liệu không đạt. Xem `check_name` và `failed_count` trong `ops.quality_results` theo `run_id`, sửa nguồn và chạy lại. |
+| `PUBLICATION_ERROR` | Stop writes. Verify the [publication point](docs/RECONCILIATION.md#verifying-the-publication-point-before-backfilling) and a verified backup before backfilling. Both `sync` and `sync --full` halt before reading sources. |
+| `WINDOW_ERROR` | Compare `upper` and `last_successful_upper` in logs and check system clocks before retrying. Both full and incremental runs reject backwards cutoffs. Rerunning within the same second is allowed. |
+| `VALIDATION_ERROR` | Look up the ID and failing field in `ops.quarantine`. For example, fix `--5` in `amount_cents` against refund documentation and rerun. |
+| `EXTRACT_ERROR` | Check the source and pagination. The API must return orders within `[lower, upper)`, strictly increasing by `(updated_at, order_id)` across pages. Every page must include a non-empty string `next_cursor`, or `null` on the final page. |
+| `QUALITY_CONTRACT_ERROR` | Align the [SQL checks query](sql/003_quality_checks.sql) with the [v1 check registry](commerce_hub/quality.py). Both `sync` and `check` require all 14 distinct names, valid descriptions, and `passed` matching `failed_count = 0`. |
+| `QUALITY_CHECK_FAILED` | The check contract is valid, but data failed a check. Inspect `check_name` and `failed_count` in `ops.quality_results` by `run_id`, fix the source, and rerun. |
 
-Chỉ một lượt đồng bộ được giữ khóa ghi từ trước khi khởi tạo schema đến khi đóng kết nối. Khi gặp lỗi, tra `ops.pipeline_runs` và `ops.quarantine` theo `run_id` để xem giai đoạn, mã lỗi và bản ghi liên quan. Các phiên bản raw đã lưu giữ nguyên `first_seen_run_id`. Staging và checkpoint chỉ thay đổi khi công bố thành công. Nếu tiến trình bị ngắt, lượt kế tiếp sau khi lấy được khóa sẽ đánh dấu lượt còn `running` là `failed` với mã `INTERRUPTED`.
+Only one sync holds the writer advisory lock from before schema initialization until the connection closes. On failure, query `ops.pipeline_runs` and `ops.quarantine` by `run_id` for the stage, error code, and related records. Stored raw versions retain their `first_seen_run_id`. Staging and checkpoints change only on successful publication. If a process crashes mid-run, the next writer holding the lock marks any leftover `running` attempt as `failed` with code `INTERRUPTED`.
 
-## Chạy bộ kiểm thử (Unit + Integration DB)
+## Running the Test Suite (Unit + Integration DB)
 
-[Workflow GitHub Actions](.github/workflows/tests.yml) chạy hai job độc lập cho mỗi pull request. Job unit dùng Python 3.12. Job tích hợp dựng PostgreSQL 17 mới, kiểm tra đường từ chối reset, chạy toàn bộ vòng đời đồng bộ trên fixture ba đơn và nghiệm thu 10.000 đơn. Lỗi kết nối làm job tích hợp thất bại.
+The [GitHub Actions workflow](.github/workflows/tests.yml) runs two independent jobs per pull request. The unit job runs on Python 3.12. The integration job starts a fresh PostgreSQL 17 service, verifies the reset-guard failure path, runs the full sync lifecycle on the 3-order fixture, and checks 10,000-order acceptance. Connection errors fail the integration job.
 
-[Trình chạy test](tests/run_suite.py) tìm các module `test_*.py` trong `tests/` và thư mục con. Đặt tên `test_integration*.py` cho bài cần PostgreSQL. Các module còn lại chạy ở job unit. Job tích hợp luôn gọi riêng `tests.check_reset_guard` trước các module tích hợp.
+The [test runner](tests/run_suite.py) discovers `test_*.py` modules under `tests/` and subdirectories. Modules needing PostgreSQL are named `test_integration*.py`; all other modules run in the unit job. The integration job always invokes `tests.check_reset_guard` separately before the integration modules.
 
-**Database dành cho test.** Bài lifecycle đọc `current_database()` ngay trên kết nối sắp reset. Nếu tên chính xác là `commerce_test`, bài test xóa bốn schema `mart`, `stg`, `raw`, `ops` rồi dựng lại chúng. Hãy dùng một `commerce_test` dành riêng cho kiểm thử. Trong CI, tài khoản `commerce_ci` có quyền tạo schema trong `commerce_test` và chỉ được đọc bảng đánh dấu trong database thử thứ hai, `commerce_reset_probe`.
+**Dedicated test database.** The lifecycle suite inspects `current_database()` on the connection about to be reset. Only when the name is literally `commerce_test` does the test drop and recreate the four schemas (`mart`, `stg`, `raw`, `ops`). Use a dedicated `commerce_test` database. In CI, `commerce_ci` can create schemas in `commerce_test` and only read the sentinel table in the second database, `commerce_reset_probe`.
 
-### Chạy hai job tương đương CI trên máy cá nhân
+### Running Both CI Jobs Locally
 
-Từ thư mục gốc, dùng Python 3.12 để cài dependency và chạy unit test.
+From the repository root using Python 3.12, install dependencies and run unit tests:
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m tests.run_suite unit
 ```
 
-Để chạy cả bài bảo vệ reset và bài lifecycle, mở một phiên PowerShell ở thư mục gốc. Tạo PostgreSQL 17 dùng một lần trên cổng local 55432.
+To run both the reset-guard check and the lifecycle tests, open a PowerShell session at the repository root and start a disposable PostgreSQL 17 container on local port 55432:
 
 ```powershell
 $env:READER_PASSWORD = 'ci-reader'
@@ -204,7 +204,7 @@ docker run --rm --detach --name commerce-pr-db -p 127.0.0.1:55432:5432 -e POSTGR
 docker exec commerce-pr-db pg_isready -h 127.0.0.1 -U postgres -d postgres
 ```
 
-Khi `pg_isready` trả `accepting connections`, chạy hai script khởi tạo theo thứ tự dưới đây trên cluster mới. Bộ test đăng nhập riêng bằng `hub_reader` để kiểm tra sáu câu SQL và các thẻ dashboard.
+Once `pg_isready` returns `accepting connections`, run both initialization scripts in order on the fresh cluster. The suite logs in separately as `hub_reader` to test the six SQL queries and dashboard cards.
 
 ```powershell
 docker cp docker/init-db.sql commerce-pr-db:/tmp/init-db.sql
@@ -215,39 +215,40 @@ $env:TEST_DATABASE_URL = 'postgresql://commerce_ci:ci-test@127.0.0.1:55432/comme
 python -m tests.run_suite integration
 ```
 
-Kiểm tra tất cả các bài báo `ok`, sau đó dừng container dùng một lần và đóng phiên PowerShell.
+Verify that all tests report `ok`, then stop the disposable container and close the PowerShell session:
 
 ```powershell
 docker stop commerce-pr-db
 ```
 
-Với môi trường Compose của dự án đã khởi tạo ở phần chạy nhanh, có thể chạy unit test và bài lifecycle bằng lệnh sau. Bài kiểm tra riêng cho `commerce_reset_probe` dùng quy trình CI ở trên.
+When using the project Compose environment created in the quickstart, you can run both unit and lifecycle tests with the command below. The standalone `commerce_reset_probe` check uses the CI procedure above.
 
 ```bash
 docker compose run --rm --build pipeline python -m unittest discover -s tests -v
 ```
 
-## Thiết lập Dashboard trên Metabase
+## Metabase Dashboard Setup
 
-Compose ghim Metabase `v0.65.9.4`. Các thẻ vận hành cần [migration 005](sql/005_reconciliation.sql), [view kiểm tra điểm công bố](sql/006_publication_guard.sql) và view `ops.quality_checks_v1` do `sync` tạo từ [14 tên kiểm định](commerce_hub/quality.py). Sau khi chạy `sync` thành công bằng image mới và `check --record`, chạy `docker compose up -d metabase`, mở [Metabase](http://localhost:3000) và tạo tài khoản quản trị nếu đây là lần đầu. Có thể bỏ qua bước thêm nguồn dữ liệu trong trình thiết lập.
+Compose pins Metabase `v0.65.9.4`. Operational cards require [migration 005](sql/005_reconciliation.sql), the [publication guard view](sql/006_publication_guard.sql), and `ops.quality_checks_v1` created by `sync` from the [14 quality-check names](commerce_hub/quality.py). After a successful `sync` with the current image and `check --record`, run `docker compose up -d metabase`, open [Metabase](http://localhost:3000), and create the admin account if this is the first launch. You can skip adding a data source in the onboarding wizard.
 
 ```bash
 docker compose run --rm --no-deps --build pipeline python dashboard/provision.py
 ```
 
-Nhập email và mật khẩu quản trị Metabase tại lời nhắc. Script tạo kết nối **Commerce Hub (hub_reader)**, xác nhận tài khoản PostgreSQL đang dùng, rồi tạo bộ sưu tập và dashboard **Commerce Data Hub**. Mở đường dẫn `/dashboard/<id>` được in ra ở địa chỉ Metabase trên. Chạy lại lệnh để cập nhật truy vấn, bố cục và bộ lọc của dashboard do script quản lý. Nếu muốn tự chỉnh sửa, hãy tạo bản sao trước.
+Enter the Metabase admin email and password at the prompt. The script creates the **Commerce Hub (hub_reader)** database connection, verifies the active PostgreSQL role, and creates the collection and **Commerce Data Hub** dashboard. Open the printed `/dashboard/<id>` path at the Metabase URL above. Rerun the command to refresh queries, layout, and filters on the managed dashboard. If you want to customize cards manually, duplicate the dashboard first.
 
-Với volume PostgreSQL đã tồn tại, dùng mật khẩu hiện tại của `hub_reader` trong `.env`. Muốn đổi mật khẩu, chạy `docker compose exec postgres psql -U hub_admin -d commerce` với tên quản trị và database tương ứng, nhập `\password hub_reader`, rồi cập nhật `.env` và kết nối đã có trong Metabase. Script khởi tạo PostgreSQL chỉ chạy khi tạo volume.
+For an existing PostgreSQL volume, use the current `hub_reader` password from `.env`. To change it, run `docker compose exec postgres psql -U hub_admin -d commerce` with the matching admin role and database, execute `\password hub_reader`, and update `.env` plus the saved Metabase connection. The PostgreSQL init script runs only when creating a fresh volume.
 
-| Trang | Bộ lọc và cách đọc |
+| Page | Filters and interpretation |
 |---|---|
-| Sales Overview | Chọn khoảng **Event date** theo ngày thanh toán hoặc phát sinh hoàn tiền tại Việt Nam. Các thẻ hiển thị số đơn đã thanh toán, tiền hàng, hoàn tiền và doanh số ròng. Hai biểu đồ so sánh doanh số theo ngày và theo kênh. |
-| Orders & Products | **Paid date** chọn nhóm đơn theo ngày thanh toán gốc. AOV sau hoàn gồm mọi khoản hoàn thành công đã biết. Số lượng theo SKU là số bán ra. |
-| Data Operations | **Sync history** hiển thị hai biên cửa sổ và số dòng lấy / công bố cho từng nguồn. **Publication** hiển thị lượt thành công và số hoàn chờ lúc đồng bộ. **Reconciliation** hiển thị lịch sử và số dòng chờ khi đối soát đúng lượt và mốc chốt đó. Dấu `?` biểu thị số chưa biết. |
+| Sales Overview | Select an **Event date** range by Vietnam payment date or refund date. Cards display paid orders, merchandise sales, refunds, and net sales. Two charts compare sales by day and by channel. |
+| Orders & Products | **Paid date** groups orders by original payment date. Post-refund AOV includes all known succeeded refunds. Units by SKU reflect gross units sold. |
+| Data Operations | **Sync history** shows both window boundaries and fetched / published counts per source. **Publication** shows the latest published run and refunds waiting at sync time. **Reconciliation** shows check history and waiting row counts for that matching run and cutoff. `?` denotes an unknown count. |
 
-Hai trang kinh doanh dùng chung bộ lọc **Channel** gồm `all`, `web`, `marketplace`. Bộ lọc ngày riêng của từng trang mặc định từ 01/09 đến 30/11/2026. Với [fixture ba đơn](docs/KPI_DEFINITIONS.md), doanh số ròng lần lượt là 42, 22 và 20 USD. Chọn cả hai đầu khoảng ngày sự kiện là 02/10 để thấy −6 USD. Đặt lại kênh `all`, chọn ngày thanh toán 30/09 để thấy AOV sau hoàn 12 USD. Khoảng ngày trống cho 0 đơn và AOV trống. Sau một lượt hoàn vượt mức, **Latest attempt** hiển thị `failed` và **Publication** vẫn trỏ tới lượt thành công trước đó.
+Both business pages share the **Channel** filter (`all`, `web`, `marketplace`). Each page's date filter defaults to 2026-09-01 through 2026-11-30. On the [3-order fixture](docs/KPI_DEFINITIONS.md), net sales are USD 42, 22, and 20 respectively. Setting both ends of Event date to 2026-10-02 shows −USD 6. Resetting Channel to `all` and selecting Paid date 2026-09-30 shows a post-refund AOV of USD 12. An empty date range yields 0 orders and blank AOV cards. After an over-refund failure, **Latest attempt** displays `failed` while **Publication** continues pointing to the prior successful run.
 
-## Tài liệu tham khảo thêm
+## Additional Documentation
 
-- Định nghĩa KPI chi tiết: [KPI_DEFINITIONS.md](docs/KPI_DEFINITIONS.md)
-- Case study tiếng Anh: [CASE_STUDY_EN.md](docs/CASE_STUDY_EN.md)
+- [Project Completion Plan and Acceptance Criteria](docs/COMPLETION_PLAN.md)
+- Detailed KPI definitions: [KPI_DEFINITIONS.md](docs/KPI_DEFINITIONS.md)
+- Case study: [CASE_STUDY_EN.md](docs/CASE_STUDY_EN.md)

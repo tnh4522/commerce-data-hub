@@ -1,52 +1,52 @@
-# Lịch sử công bố và nâng cấp database
+# Publication History and Database Upgrades
 
-Lần `sync` đầu tiên sau khi cập nhật sẽ chạy [migration 004](../sql/004_accepted_history.sql) trên cả database mới và volume cũ. Hãy dừng các tiến trình ghi và thử phục hồi bản sao lưu trước khi nâng cấp volume đang dùng. Pipeline giữ khóa ghi khi chạy migration trong giao dịch khởi tạo schema và ghi phiên bản 4 vào `raw.schema_migrations`. Giao dịch này hoàn tất trước khi đọc nguồn. Một lượt lấy dữ liệu thất bại sau đó vẫn giữ schema mới.
+The first `sync` after updating applies [migration 004](../sql/004_accepted_history.sql) on both fresh databases and existing volumes. Stop all writers and test restoring a backup before upgrading a live volume. The pipeline holds the writer lock while applying the migration inside the schema-initialization transaction and records version 4 in `raw.schema_migrations`. That transaction completes before reading sources, so a subsequent extraction failure still keeps the updated schema.
 
-## Khi một phiên bản đến lại
+## When a Version Reappears
 
-- [Pipeline](../commerce_hub/pipeline.py) lưu dữ liệu nhận được vào `raw.records` trước khi kiểm định nghiệp vụ. Cột `first_seen_run_id` luôn trỏ tới lần thấy đầu, kể cả khi lần đó lỗi hoặc khoản hoàn chưa đến hạn.
-- [Bộ kiểm tra lịch sử](../commerce_hub/history.py) so sánh mọi đơn trong cửa sổ API và mọi khoản hoàn có `updated_at < upper` với `raw.accepted_versions` trước khi chọn bản mới nhất. Cùng loại nguồn, ID chuẩn và thời điểm UTC mà khác hash sẽ gây `VERSION_CONFLICT`, kể cả khi staging đã có bản mới hơn. Gửi lại nguyên bản cũ giữ nguyên dữ liệu hiện hành.
-- `raw.item_owners` giữ mã đơn đầu tiên đã biết của mỗi `item_id`. Xóa dòng khỏi đơn vẫn giữ quan hệ này. Chuyển dòng sang đơn khác gây `VALIDATION_ERROR`. Khi gặp xung đột, tra `ops.quarantine` theo `run_id`, sửa nguồn rồi chạy lại.
-- Chỉ các phiên bản thực sự ghi vào staging mới được ghi vào lịch sử. Lịch sử, staging, kết quả kiểm định thành công và checkpoint cùng commit. Nếu công bố thất bại, bản sửa của phiên bản chưa từng công bố có thể dùng lại thời điểm cũ. Khi sửa phiên bản đã công bố, nguồn phải cấp `updated_at` mới hơn.
+- The [pipeline](../commerce_hub/pipeline.py) inserts received payloads into `raw.records` before business validation. `first_seen_run_id` always points to the first run that observed the payload, even if that run failed or a refund was still pending cutoff eligibility.
+- The [history validator](../commerce_hub/history.py) checks every order inside the API window and every refund with `updated_at < upper` against `raw.accepted_versions` before picking the latest version. The same source type, normalized ID, and UTC timestamp with a different hash triggers `VERSION_CONFLICT`, even when staging already holds a newer version. Re-sending the exact older version leaves current staging untouched.
+- `raw.item_owners` records the first known `order_id` for each `item_id`. Removing a line item from an order preserves that ownership. Moving an item ID to a different order raises `VALIDATION_ERROR`. On conflict, inspect `ops.quarantine` by `run_id`, fix the source, and rerun.
+- Only versions actually written to staging are recorded in accepted history. History, staging, passing quality-check results, and the checkpoint commit together. If publication fails, a corrected version that was never published may reuse an older timestamp. Correcting an already-published version requires a newer `updated_at` from the source.
 
-### Thay dòng hàng đã có khoản hoàn
+### Replacing an Order Line with an Existing Refund
 
-Một `refund_id` chỉ thuộc một đơn. Có thể sửa `item_id` của khoản hoàn đã công bố khi cùng lô có đủ hai phiên bản với `updated_at` mới hơn bản tương ứng trong staging. Cả hai phải lọt vào cửa sổ đồng bộ. Dòng đích phải thuộc chính đơn đó. Việc chỉ thay số tiền hoặc trạng thái hoàn vẫn tuân theo quy tắc phiên bản thông thường.
+A `refund_id` belongs to a single order. You can update the `item_id` of an already-published refund when the same batch supplies newer versions (`updated_at` greater than staging) of both the order and the refund. Both must fall within the sync window, and the target item must belong to that order's new snapshot. Changing only the refund amount or status follows the standard versioning rules.
 
-Ví dụ với [ba đơn mẫu](../fixtures/three_orders_orders.json), thay `ITM0000001` của `ORD000001` bằng `REPLACEMENT`. Trong [CSV hoàn tiền](../fixtures/three_orders_refunds.csv), giữ mã `REF000001`, đơn và số tiền 600 cent, đổi dòng sang `REPLACEMENT`. Đặt `updated_at` của cả đơn và khoản hoàn là `2026-10-05T00:00:00Z` sau khi nạp bản gốc với mốc chốt cùng thời điểm. Khởi động lại mock API và đồng bộ với mốc chốt sau thời điểm này. Nếu đơn đã nằm ngoài cửa sổ 48 giờ, dùng `sync --full`.
+For example, starting from the [3-order fixture](../fixtures/three_orders_orders.json), replace `ITM0000001` on `ORD000001` with `REPLACEMENT`. In the [refunds CSV](../fixtures/three_orders_refunds.csv), keep `REF000001`, the order ID, and 600 cents, and point `item_id` to `REPLACEMENT`. Set `updated_at` on both the order and the refund to `2026-10-05T00:00:00Z` after loading the originals at that cutoff. Restart the mock API and sync with a cutoff after that timestamp. If the order falls outside the 48-hour lookback window, run `sync --full`.
 
-Pipeline kiểm tra trạng thái cuối của toàn lô trước khi ghi. Mọi khoản hoàn đã biết vẫn cần dòng hợp lệ, kể cả khi CSV thiếu mã hoàn hoặc bản sửa đang chờ. Chỉ các khoản hoàn thành công được cộng vào hạn mức của dòng đích. Khi ghi, pipeline thêm dòng đích, chuyển tham chiếu rồi mới xóa dòng cũ trong các đơn vừa cập nhật. Chủ của mã cũ vẫn nằm trong `raw.item_owners`.
+The pipeline validates the final state of the entire batch before writing. Every already-known refund still requires a valid order line even if omitted from the CSV or if a line-move update is pending. Only succeeded refunds count toward the target line's refundable merchandise limit. During publication, the pipeline inserts the target line, updates refund references, and then deletes removed lines for updated orders. Ownership of the old item ID remains in `raw.item_owners`.
 
-Nếu lô bị từ chối, xem `source_id`, `error_code` và `error_message` trong `ops.quarantine`. Đối chiếu tất cả khoản hoàn liên quan trước khi thử lại. Khi cần quay lại image cũ, giữ nguyên lịch sử và bản nguồn trước thay đổi, tạm dừng các lô cần chuyển tham chiếu vì image cũ có thể xóa dòng quá sớm.
+If the batch is rejected, inspect `source_id`, `error_code`, and `error_message` in `ops.quarantine` and reconcile all related refunds before retrying. If you need to roll back to an older image, preserve history and pre-change source files and hold batches containing item-reference moves because older code may delete the old line before updating refunds.
 
-### Khi bản chuyển dòng chưa qua giờ chốt
+### When a Line-Move Refund Has Not Passed the Cutoff
 
-CSV có thể chứa bản mới của một khoản hoàn với `updated_at >= upper`. Trước khi ghi staging, [pipeline](../commerce_hub/pipeline.py) so bản chờ mới nhất của từng mã với khoản hoàn sẽ có hiệu lực tại mốc chốt. Nếu bản chờ cần chuyển sang dòng khác có trong phiên bản đơn sắp công bố, cả lô dừng với `PENDING_REFUND_MOVE`. Cách này giữ phiên bản đơn cho lần chạy tiếp theo. Quy tắc dựa vào thời điểm cập nhật, độc lập với giá trị cột `status` của khoản hoàn.
+The CSV may contain a newer refund revision with `updated_at >= upper`. Before writing staging, the [pipeline](../commerce_hub/pipeline.py) compares the latest pending revision for each refund ID against the revision eligible at the cutoff. If a pending revision moves an existing refund to another line present in an order version about to be published, the entire batch halts with `PENDING_REFUND_MOVE`. This holds back the order revision until the next run. The rule depends solely on `updated_at` and is independent of the refund's `status` column.
 
-| Tình huống | Kết quả |
+| Scenario | Outcome |
 |---|---|
-| Dòng cũ còn hoặc bị thay, dòng mới có trong đơn, khoản chuyển đúng biên hoặc muộn hơn | Giữ nguyên checkpoint, staging, chủ dòng và lịch sử công bố. Raw lưu những bản đã nhận. |
-| Khoản chuyển trước biên, đơn cũng mới và nằm trong cửa sổ | Công bố cả hai cùng giao dịch sau khi kiểm tra chủ đơn, dòng đích và hạn mức. Lỗi SQL hoàn tác cả hai. |
-| Nhiều khoản hoàn cùng đơn hoặc nhiều đơn trong lô | Chỉ cần một bản chuyển đang chờ để dừng cả lô. Thông báo nêu số mã cần chuyển và thời điểm muộn nhất phải vượt qua. |
-| Khoản hoàn mới chưa có phiên bản tại mốc chốt, hoặc chỉ thay tiền hay trạng thái trên cùng dòng | Không giữ đơn vì khoản chờ này. Chỉ bản đủ điều kiện mới tham gia tính tiền. |
-| Bản chờ mới hơn hủy việc chuyển dòng | So bản mới nhất theo thời gian, bất kể thứ tự CSV. Nếu lô chứa các bản mâu thuẫn cùng giờ về việc chuyển, xử lý `VERSION_CONFLICT`. Khi đủ điều kiện, mọi phiên bản vẫn phải qua kiểm tra xung đột. |
-| Nguồn sửa bản chưa công bố hoặc bỏ mã hoàn khỏi CSV tiếp theo | Kiểm lại theo tệp mới. Không phát lại từ raw hay suy ra xóa. Khoản đã công bố vẫn cần dòng hợp lệ, kể cả khi thiếu mã trong CSV. |
-| Dòng đích chưa có trong phiên bản đơn đang xét | Cần phiên bản đơn khác chứa dòng đích. Nếu dòng hiện hành đã mất, kiểm tra tham chiếu vẫn từ chối lô. |
-| Đổi sang đơn khác, vượt hạn mức hoặc thiếu đơn mới khi khoản chuyển đã đủ điều kiện | Từ chối lô. Yêu cầu nguồn sửa theo hợp đồng. |
+| Old item kept or replaced, new item in the order, refund move at or after cutoff | Checkpoint, staging, item ownership, and accepted history stay unchanged. Raw stores the observed payloads. |
+| Refund move before cutoff, order also newer and within window | Both publish in the same transaction after checking order ownership, target item, and refund cap. Any SQL error rolls back both. |
+| Multiple refunds on an order or multiple orders in a batch | A single pending line move holds the whole batch. The error reports the refund count and the latest timestamp the cutoff must pass. |
+| Brand-new refund not yet seen at cutoff, or pending edit changing only amount or status on the same item | Does not hold the order. Only eligible revisions affect totals. |
+| Newer pending revision cancels the line move | Evaluated using the latest revision by timestamp regardless of CSV row order. Conflicting timestamps for a move trigger `VERSION_CONFLICT`. Once eligible, all versions still undergo conflict checks. |
+| Source fixes an unpublished revision or drops the refund from the next CSV | Re-evaluated against the new CSV. Nothing is replayed from raw or inferred as deleted. Already-published refunds still require a valid item even when omitted from the CSV. |
+| Target item missing from the candidate order revision | Requires another order revision containing the target item. If the current line is missing, referential checks still reject the batch. |
+| Move to a different order, over-refund, or missing order update once the move becomes eligible | Batch rejected. Source must be corrected per the data contract. |
 
-**Ca C5 trên ba đơn mẫu.** Các giờ sau tính theo UTC tháng 10/2026. Sau khi chốt lúc 00:00 ngày 05, tách đơn `ORD000001` thành dòng cũ 1.000 cent và dòng `NEW` 800 cent lúc 01:00 cùng ngày. Khoản `REF000001` 600 cent chuyển sang `NEW` lúc 00:00 ngày 06. Trên bản trước mốc 19, chốt đúng lúc đó công bố riêng đơn và cả hai lần nạp đủ ngày 07 và 08 đều thiếu đơn mới. Với bản sửa, lượt 2 dừng, giữ lượt 1 và ghi hai quan sát mới. Chốt ngày 07 với cùng nguồn công bố một đơn và một khoản hoàn, giữ 4.200 cent và một tham chiếu `NEW`. Lượt chạy lại có `new_raw=0`.
+**Case C5 on the 3-order fixture.** Times below are October 2026 UTC. After a cutoff at `00:00` on October 5, split `ORD000001` into the original line at 1,000 cents and a `NEW` line at 800 cents at `01:00` on October 5. Move `REF000001` (600 cents) to `NEW` at `00:00` on October 6. Before milestone 19, a cutoff at `00:00` on October 6 published only the order, and subsequent full syncs on October 7 and 8 failed with a missing target item. With the fix, run 2 halts, preserves run 1, and records two new raw observations. Syncing on October 7 with the same sources publishes one order and one refund, keeps 4,200 net cents and one reference to `NEW`, and a rerun yields `new_raw=0`.
 
-**Cách xử lý**
+**Operator procedure**
 
-1. Tra `ops.quarantine` theo `run_id`. Khi gặp `PENDING_REFUND_MOVE`, xem ID khoản hoàn, đơn, dòng cũ, dòng mới và mốc `upper >` trong `error_message`. Lượt có trạng thái `failed`, hai bộ đếm công bố bằng 0. Khi chuẩn hóa xong CSV, `refunds_pending` đếm mọi dòng chưa đến hạn, kể cả các dòng không cần chuyển.
-2. Giữ đủ cặp phiên bản ở nguồn. Chờ giờ chốt vượt hẳn mốc ghi trong lỗi rồi chạy `sync`. Nếu giờ cập nhật đơn trước checkpoint thành công gần nhất trừ 48 giờ, dùng `sync --full`. Sau đó chạy `check --require-current --json` trên snapshot đầy đủ, đối chiếu mã lượt, tham chiếu và số tiền.
-3. Nếu CSV chuyển dòng chỉ xuất hiện sau khi đơn đã công bố, nạp đủ cũng không làm phiên bản đơn cũ trở thành mới. Yêu cầu nguồn phát hành lại đơn có dòng đích với `updated_at` mới hơn và cung cấp lại khoản chuyển chưa công bố trong cùng lô. Không tự đổi giờ trong DB.
+1. Query `ops.quarantine` by `run_id`. For `PENDING_REFUND_MOVE`, inspect the refund ID, order ID, old item, new item, and required `upper >` timestamp in `error_message`. The run status is `failed` with zero published rows. Once CSV normalization succeeds, `refunds_pending` counts all rows at or after cutoff, including non-move rows.
+2. Keep both paired revisions in the sources. Wait until the sync cutoff passes the timestamp in the error and run `sync`. If the order's `updated_at` is earlier than the last successful checkpoint minus 48 hours, run `sync --full`. Then run `check --require-current --json` on the full snapshot and verify the run ID, references, and totals.
+3. If the line-move CSV appeared only after the order was already published, `sync --full` will not treat the existing order as new. Ask the source to emit a new revision of the order containing the target item with a newer `updated_at` alongside the unpublished refund move in the same batch. Do not edit timestamps directly in the database.
 
-**Tác động và hoàn tác.** Trong [bài thử hai đơn](../tests/test_integration_db.py), thay đổi kênh của đơn độc lập cũng phải đợi. Khi dữ liệu hợp lệ, lượt sau công bố cả hai đơn và một khoản hoàn mà không thêm raw. Giữ một checkpoint chung cho đến khi có thể theo dõi riêng các đơn bị trì hoãn. Nếu phải quay lại image cũ, dừng các lô chuyển dòng trước, giữ bản nguồn và lịch sử, rồi yêu cầu xuất lại cặp phiên bản như trên. Mốc này không đổi schema hoặc quyền.
+**Blast radius and rollback.** In the [two-order integration test](../tests/test_integration_db.py), an unrelated order's channel update must also wait. Once valid, the subsequent sync publishes both orders and the refund without adding raw records. A single shared checkpoint remains until per-order deferral tracking is introduced. To roll back to an older image, hold line-move batches first, keep the source files and accepted history, and ask the source to re-emit the paired revisions as described above. Milestone 19 makes no schema or privilege changes.
 
-### Lần nhận có thời gian nguồn sai
+### Observations with Invalid Source Timestamps
 
-Nếu API trả đơn có ID hợp lệ nhưng `updated_at` sai, pipeline giữ đơn gây lỗi và dừng ở `EXTRACT_ERROR`. Với CSV, lỗi thời gian nguồn được phát hiện khi chuẩn hóa. Từ phiên bản 4, mỗi payload sai thời gian có `source_updated_at IS NULL`, nhận diện theo loại nguồn, ID và hash. Mỗi lượt nhận có một liên kết riêng với thời điểm ghi nhận trong database. Truy vấn bằng tài khoản sở hữu schema.
+If the API returns an order with a valid ID but an invalid `updated_at`, the pipeline saves the offending row and stops with `EXTRACT_ERROR`. For CSV inputs, invalid source timestamps are caught during normalization. Since schema version 4, payloads with invalid timestamps are stored with `source_updated_at IS NULL`, deduplicated by source type, ID, and hash, with each attempt linked to its observation time in the database. Query as the schema owner:
 
 ```sql
 SELECT r.source_type, r.source_id, r.id, r.first_seen_run_id,
@@ -58,10 +58,10 @@ LEFT JOIN ops.quarantine q ON q.run_id = i.run_id
 ORDER BY r.id, i.run_id;
 ```
 
-## Thử nâng cấp và phục hồi
+## Upgrade and Recovery Rehearsal
 
-1. Dừng đồng bộ, giữ bản nguồn tương ứng checkpoint, dùng `pg_dump -Fc` tạo bản sao lưu. Dùng `createdb` tạo database thử trống rồi chạy `pg_restore --exit-on-error -d <db_thu> <tep_dump>` với các role tương ứng. Xác minh đích bằng `SELECT current_database();`. Chỉ thực hiện các bước thử dưới đây trên bản sao.
-2. Từ thư mục gốc, mở `psql -X -v ON_ERROR_STOP=1 -d <db_thu>` bằng tài khoản sở hữu bảng. Ghi lại kết quả đối chiếu dưới đây trước khi thử, sau mỗi lần nâng cấp và sau phục hồi.
+1. Stop syncs, retain the source snapshot matching the checkpoint, and take a `pg_dump -Fc` backup. Create an empty test database with `createdb` and run `pg_restore --exit-on-error -d <test_db> <dump_file>` with matching roles. Confirm the target with `SELECT current_database();`. Perform all rehearsal steps below only on the copy.
+2. From the repository root, open `psql -X -v ON_ERROR_STOP=1 -d <test_db>` as the table owner. Record the control metrics below before upgrading, after each migration pass, and after restore:
 
 ```sql
 SELECT (SELECT count(*) FROM raw.records) AS raw_rows,
@@ -73,7 +73,7 @@ SELECT (SELECT count(*) FROM raw.records) AS raw_rows,
 FROM (SELECT 1) seed LEFT JOIN ops.checkpoints c ON true;
 ```
 
-3. Chạy khối sau trong `psql` trên bản sao trước mốc 8. Sau `ROLLBACK`, `SELECT to_regclass('raw.accepted_versions');` phải trả về NULL. Tiếp theo chạy lại khối hai lần với `COMMIT` thay cho `ROLLBACK`. Hai lần phải trả cùng số dòng, chỉ có một bản ghi phiên bản 4, các số đối chiếu ở bước 2 giữ nguyên.
+3. Run the block below in `psql` on a pre-milestone-8 copy. After `ROLLBACK`, `SELECT to_regclass('raw.accepted_versions');` must return `NULL`. Then run the block twice with `COMMIT` instead of `ROLLBACK`. Both passes must yield identical row counts, a single version-4 row, and unchanged control metrics from step 2.
 
 ```sql
 BEGIN;
@@ -86,11 +86,11 @@ SELECT (SELECT count(*) FROM raw.schema_migrations WHERE version = 4) AS applied
 ROLLBACK;
 ```
 
-4. Kiểm tra `check --sql-only` trên bản sao đã nâng cấp. Nếu cần quay lại sau khi commit, giữ các tiến trình ghi ở trạng thái dừng, khôi phục dump vào một database riêng và đối chiếu trước khi chuyển kết nối về phiên bản cũ. Nếu đã có lượt mới, giữ cả database mới và nguồn để đối soát, phát lại phần phát sinh sau bản sao lưu. Tránh chạy pipeline cũ trên schema mới vì nó sẽ bỏ qua lịch sử công bố.
+4. Run `check --sql-only` against the upgraded copy. To roll back after commit, keep writers stopped, restore the pre-upgrade dump into a separate database, and reconcile before switching connections back to the older code. If new syncs already ran, preserve both the newer database and sources to reconcile and replay changes after the backup point. Never run the old pipeline against the new schema, as it will ignore accepted history.
 
-### Phạm vi dữ liệu cũ
+### Scope of Legacy Data
 
-Migration lấy `published_run_id` và hash từ staging hiện hành. Với dòng hàng còn tồn tại, lượt công bố hiện hành là bằng chứng sớm nhất mà migration có thể xác nhận. Các dòng đã biến mất trước khi nâng cấp có thể thiếu thông tin chủ. Truy vấn sau liệt kê các bản raw chưa chứng minh được tại thời điểm chuyển đổi.
+Migration 004 backfills `published_run_id` and hashes from current staging. For surviving order lines, the current publishing run is the earliest proof available to the migration. Lines removed before upgrading may lack ownership records. The query below lists raw records that could not be verified at migration time:
 
 ```sql
 SELECT r.id, r.source_type, r.source_id, r.source_updated_at,
@@ -99,22 +99,22 @@ FROM raw.unverified_legacy u JOIN raw.records r ON r.id = u.record_id
 ORDER BY r.source_type, r.source_id, r.id;
 ```
 
-Danh sách được chốt khi nâng cấp. Thời gian thay thế mà mã cũ từng ghi cho payload lỗi vẫn được giữ nguyên. Muốn bổ sung các phiên bản và chủ cũ, cần snapshot đã xác nhận của từng lần công bố liên quan. Chỉ dựa vào trạng thái thành công của lượt thấy đầu có thể nhận nhầm cả khoản hoàn đang chờ.
+This list is frozen at upgrade time. Fallback timestamps previously recorded by older code for malformed payloads are preserved. Backfilling historical versions and removed item owners requires verified snapshots of the relevant past publications. Relying only on whether `first_seen_run_id` succeeded could misclassify a pending refund.
 
-## Kết quả thử trên PostgreSQL 17
+## PostgreSQL 17 Verification Results
 
-Trên bản sao dữ liệu demo của `1d0b16b`, sau thử hoàn tác, áp dụng hai lần và phục hồi dump vào database riêng, cả ba đường kiểm tra đều giữ 10.908 bản raw, 10.000 đơn, 16.841 dòng, 908 khoản hoàn, 86.250.150 cent và checkpoint lượt 3 cùng mốc thời gian. Cả hai lần áp dụng đều có 10.908 phiên bản, 16.841 chủ và 0 bản chưa xác minh. Cả 14 kiểm tra SQL trên bản sao đã nâng cấp đều đạt. [Kiểm thử tích hợp](../tests/test_integration_db.py) còn mô phỏng một bản cũ chưa xác minh và một bản được công bố sau lần đầu thất bại.
+On a demo copy from `1d0b16b`, after rollback testing, two migration passes, and restoring the dump into a separate database, all three verification paths preserved 10,908 raw records, 10,000 orders, 16,841 items, 908 refunds, 86,250,150 cents, and the run-3 checkpoint and cutoff. Both migration passes recorded 10,908 accepted versions, 16,841 item owners, and 0 unverified legacy rows. All 14 SQL checks passed on the upgraded copy. The [integration suite](../tests/test_integration_db.py) also exercises an unverified legacy record and a version published after an initial failed run.
 
-### Đo thời gian đồng bộ ngày 14/12/2026
+### Sync Timing on December 14, 2026
 
-Chạy [cùng kịch bản](BENCHMARK.md#reproduce-the-experiment) với seed 20261213, trên cùng dịch vụ PostgreSQL 17 và mock API đã sẵn sàng. Mỗi lượt thử dùng một database mới. So sánh [9 lần đồng bộ trên main](benchmarks/m8-before.csv) ở `1d0b16b` với [9 lần trên mốc 8](benchmarks/m8-after.csv) ở `e590d84`. Bảng ghi trung vị và khoảng nhỏ nhất đến lớn nhất của ba lần thử, tính bằng giây.
+Ran the [benchmark script](BENCHMARK.md#reproduce-the-experiment) with seed 20261213 against the same warm PostgreSQL 17 and mock API containers, using a fresh database per trial. Compares [9 main runs](benchmarks/m8-before.csv) on `1d0b16b` with [9 milestone 8 runs](benchmarks/m8-after.csv) on `e590d84`. Each cell reports median and min–max range in seconds across three trials.
 
-| Bước | Pipeline trước | Pipeline sau | Gồm Compose trước | Gồm Compose sau |
+| Step | Pipeline before | Pipeline after | Compose before | Compose after |
 |---|---:|---:|---:|---:|
-| Nạp đủ | 12,360 (11,039–12,393) | 12,267 (12,133–12,710) | 14,704 (13,381–14,726) | 14,854 (14,515–14,939) |
-| Chạy lại | 0,821 (0,787–0,842) | 0,832 (0,782–1,372) | 3,177 (2,952–3,322) | 3,405 (3,140–5,146) |
-| Thêm 5 khoản hoàn | 0,937 (0,832–1,205) | 0,858 (0,798–0,889) | 3,392 (3,340–3,636) | 3,021 (2,946–3,282) |
+| Full load | 12.360 (11.039–12.393) | 12.267 (12.133–12.710) | 14.704 (13.381–14.726) | 14.854 (14.515–14.939) |
+| Rerun | 0.821 (0.787–0.842) | 0.832 (0.782–1.372) | 3.177 (2.952–3.322) | 3.405 (3.140–5.146) |
+| Five late refunds | 0.937 (0.832–1.205) | 0.858 (0.798–0.889) | 3.392 (3.340–3.636) | 3.021 (2.946–3.282) |
 
-Cả 18 lượt đều qua `check --acceptance`. Khi chạy lại, số bản raw mới bằng 0 và doanh số giữ nguyên 86.270.000 cent. Năm khoản hoàn muộn giảm doanh số còn 86.250.150 cent.
+All 18 syncs passed `check --acceptance`. Reruns produced 0 new raw records and kept net sales at 86,270,000 cents. Five late refunds reduced net sales to 86,250,150 cents.
 
-Tra lịch sử dùng tối đa ba truy vấn theo lô cho đơn, khoản hoàn và chủ dòng hàng. Ghi lịch sử dùng tối đa ba lệnh `INSERT ... SELECT`. Thời gian trung vị bên trong pipeline khi chạy lại tăng 11 ms, với một lượt lên tới 1,372 giây. Ba mẫu mỗi bước chưa đủ để kết luận về xu hướng hiệu năng. Hai bước tăng dần chỉ đọc lại CSV vì không có đơn trong cửa sổ 48 giờ.
+History lookup issues at most three batch queries for orders, refunds, and item owners. History persistence issues at most three `INSERT ... SELECT` statements. Median in-pipeline rerun time increased by 11 ms, with one trial reaching 1.372 seconds. Three samples per step are insufficient to establish a performance trend. Both incremental steps reread the full CSV because no orders fell inside the 48-hour lookback window.
