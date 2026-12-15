@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import csv
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from psycopg.errors import InsufficientPrivilege, InvalidSchemaName, UndefinedTa
 
 from commerce_hub.core import (
     NormalizedOrder,
+    NormalizedOrderItem,
     NormalizedRefund,
     ValidationError,
     compute_reference_metrics,
@@ -26,11 +28,12 @@ from commerce_hub.core import (
     select_latest_orders,
     select_latest_refunds,
 )
-from commerce_hub.history import HistoryIssue, history_issues
+from commerce_hub.history import HistoryIssue, history_issues, publication_issues
 from commerce_hub.orders_contract import SnapshotError, index_snapshot, read_order_rows
 
 # None denotes a skipped comparison. An empty list denotes a completed comparison.
 type Sections = dict[str, list[str] | None]
+EXAMPLE_LIMIT = 10
 
 
 def _manifest_errors(
@@ -72,25 +75,78 @@ class Reconciliation:
     scope: str
     sources: dict[str, Mapping[str, int | str | None] | None]
     differences: list[dict[str, str]] = field(default_factory=list)
+    detail_counts: dict[str, int] = field(default_factory=dict)
     history_status: str = "SKIP"
     history_issues: list[HistoryIssue] = field(default_factory=list)
+    history_issue_count: int = 0
     history_note: str | None = None
+
+    def compare_details(
+        self,
+        table: str,
+        expected: Mapping[str, NormalizedOrder | NormalizedOrderItem | NormalizedRefund],
+        rows: Iterable[dict[str, Any]],
+    ) -> None:
+        """Compare only the normalized business columns selected by the caller."""
+        examples = []
+        count = 0
+        seen = set()
+
+        def mismatch(key: str, column: str) -> None:
+            nonlocal count
+            count += 1
+            if len(examples) < EXAMPLE_LIMIT:
+                examples.append(f"{key!r} {column}")
+
+        for row in rows:
+            key = row["id"]
+            seen.add(key)
+            if key not in expected:
+                mismatch(key, "unexpected row")
+                continue
+            target = expected[key]
+            for column, value in row.items():
+                if column not in ("id", "payload_hash") and value != getattr(target, column):
+                    mismatch(key, column)
+        for key in sorted(expected.keys() - seen):
+            mismatch(key, "missing row")
+        self.detail_counts[table] = count
+        self.sections[table] = [f"{count} mismatches", *examples] if count else []
+
+    def add_history_issue(self, issue: HistoryIssue) -> None:
+        self.history_issue_count += 1
+        if issue.code != "UNVERIFIED_LEGACY":
+            self.history_status = "FAIL"
+        if len(self.history_issues) < EXAMPLE_LIMIT:
+            self.history_issues.append(issue)
+        elif issue.code != "UNVERIFIED_LEGACY" and self.history_issues[-1].code == "UNVERIFIED_LEGACY":
+            # A full page of unknowns must not hide the reason for failure.
+            self.history_issues[-1] = issue
 
     def inspect_history(
         self, cur: Cursor, orders: list[NormalizedOrder], refunds: list[NormalizedRefund],
     ) -> None:
+        partial = self.scope != "snapshot"
         # A savepoint keeps the read-only KPI snapshot usable for BI readers
         # without USAGE on raw, and on installations predating migration 004.
         try:
             with cur.connection.transaction():
-                self.history_issues.extend(history_issues(cur.connection, orders, refunds, include_legacy=True))
+                for issue in chain(
+                    history_issues(cur.connection, orders, refunds, include_legacy=True),
+                    publication_issues(
+                        cur.connection,
+                        order_ids=[o.order_id for o in orders] if partial else None,
+                        refund_ids=[r.refund_id for r in refunds] if partial else None,
+                    ),
+                ):
+                    self.add_history_issue(issue)
         except InsufficientPrivilege:
             self.history_note = "Insufficient privileges to verify publication history"
         except (UndefinedTable, InvalidSchemaName):
             self.history_note = "Publication history is unavailable"
-        if any(issue.code != "UNVERIFIED_LEGACY" for issue in self.history_issues):
-            self.history_status = "FAIL"
-        elif self.history_issues or self.history_note or self.sections["orders.json"] or self.sections["refunds.csv"]:
+        if self.history_status == "FAIL":
+            return
+        if self.history_issues or self.history_note or self.sections["orders.json"] or self.sections["refunds.csv"]:
             self.history_status = "UNKNOWN"
         else:
             self.history_status = "PASS"
@@ -102,7 +158,7 @@ def _compare_versions(
     expected: dict[str, NormalizedOrder] | dict[str, NormalizedRefund],
     eligible_count: int,
     pending: list[str],
-    rows: Cursor,
+    rows: list[dict[str, Any]],
     next_lower: datetime,
     *,
     snapshot: bool,
@@ -117,6 +173,8 @@ def _compare_versions(
         "hash_mismatch": 0, "missing_from_source": 0, "unverifiable": 0,
     }
     report.sources[name] = counts
+    # Partial inputs and pending replacements cannot describe unrelated rows.
+    report.compare_details(f"stg.{name}", expected, (r for r in rows if r["id"] in expected))
 
     def difference(key: str, reason: str, action: str) -> None:
         counts[reason] += 1
@@ -184,10 +242,12 @@ def _row_errors(rows: Cursor, expected: dict, keys: tuple[str, ...]) -> list[str
             continue
         for field, target in _measures(expected[key]).items():
             actual = row[field]
-            if target != actual:
+            if target != actual and field == "product_name":
+                errors.append(f"{key} product_name mismatch")
+            elif target != actual:
                 errors.append(f"{key} {field} expected={target} db={actual}")
     for key in sorted(expected.keys() - seen):
-        errors.append(f"{key} missing database key, expected={_measures(expected[key])}")
+        errors.append(f"{key} missing database key")
     return errors
 
 
@@ -244,7 +304,9 @@ def reconcile(
         "manifest.json": None,
         "orders.json": None,
         "refunds.csv": None,
+        "stg.orders": None,
         "stg.order_items": None,
+        "stg.refunds": None,
         "reference totals": None,
         "mart.daily_sales": None,
         "mart.daily_order_cohorts": None,
@@ -299,16 +361,27 @@ def reconcile(
     if available.intersection(files[:2]):
         report.inspect_history(cur, eligible_orders, eligible_refunds)
 
-    latest_orders = None
     if orders is not None:
         try:
             latest_orders = select_latest_orders(eligible_orders)
             sections["orders.json"] = _compare_versions(
                 report, "orders", latest_orders, len(eligible_orders),
                 [o.order_id for o in orders if o.updated_at >= upper],
-                cur.execute("SELECT order_id AS id, updated_at, payload_hash FROM stg.orders"),
+                cur.execute("""
+                    SELECT order_id AS id, customer_id, channel, status, created_at, paid_at, updated_at,
+                           currency, shipping_cents, tax_cents, total_cents, payload_hash
+                    FROM stg.orders ORDER BY order_id
+                """).fetchall(),
                 upper - lookback, snapshot=snapshot,
             )
+            items = {item.item_id: item for order in latest_orders.values() for item in order.items}
+            rows = cur.execute("""
+                SELECT item_id AS id, order_id, sku, product_name, quantity, unit_price_cents, discount_cents
+                FROM stg.order_items ORDER BY item_id
+            """)
+            report.compare_details("stg.order_items", items, (
+                row for row in rows if row["order_id"] in latest_orders or row["id"] in items
+            ))
         except ValidationError as exc:
             sections["orders.json"] = [str(exc)]
 
@@ -317,7 +390,11 @@ def reconcile(
             sections["refunds.csv"] = _compare_versions(
                 report, "refunds", select_latest_refunds(eligible_refunds), len(eligible_refunds),
                 [r.refund_id for r in refunds if r.updated_at >= upper],
-                cur.execute("SELECT refund_id AS id, updated_at, payload_hash FROM stg.refunds"),
+                cur.execute("""
+                    SELECT refund_id AS id, order_id, item_id, currency, status, amount_cents,
+                           refunded_at, updated_at, payload_hash
+                    FROM stg.refunds ORDER BY refund_id
+                """).fetchall(),
                 upper - lookback, snapshot=snapshot,
             )
         except ValidationError as exc:
@@ -337,17 +414,6 @@ def reconcile(
         if acceptance:
             sections["acceptance"] = ["Checkpoint source versions unavailable"]
         return report
-
-    if latest_orders is not None:
-        # An edit to a staging line need not change the order's stored payload hash.
-        expected_items = {
-            (order.order_id, item.item_id): {"sku": item.sku, "product_name": item.product_name}
-            for order in latest_orders.values() for item in order.items
-        }
-        sections["stg.order_items"] = _row_errors(
-            cur.execute("SELECT order_id, item_id, sku, product_name FROM stg.order_items"),
-            expected_items, ("order_id", "item_id"),
-        )
 
     try:
         sections.update(_compare_publication(cur, eligible_orders, eligible_refunds, db_totals))

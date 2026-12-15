@@ -8,7 +8,9 @@ from typing import Any
 import psycopg
 from psycopg.rows import tuple_row
 
-from commerce_hub.core import NormalizedOrder, NormalizedRefund, ValidationError, VersionConflictError
+from commerce_hub.core import (
+    NormalizedOrder, NormalizedRefund, ValidationError, VersionConflictError, canonical_payload_hash,
+)
 
 
 @dataclass(frozen=True)
@@ -26,8 +28,10 @@ class HistoryIssue:
             reason = f"Item {self.id} belongs to {self.owner_id}, cannot assign to {self.claimant_id}"
         elif self.code == "UNVERIFIED_LEGACY":
             return f"Unverified legacy {self.source} {self.id} at {self.updated_at}"
-        else:
+        elif self.code == "VERSION_CONFLICT":
             reason = f"Version conflict on {self.source} {self.id}"
+        else:
+            return f"{self.source} {self.id!r} at publication {self.published_run_id}"
         return f"{reason} at {self.updated_at} with publication {self.published_run_id}"
 
 
@@ -96,6 +100,72 @@ def history_issues(
             )
             for source, key, stamp in cur:
                 yield HistoryIssue("UNVERIFIED_LEGACY", source, key, stamp.astimezone(timezone.utc).isoformat(), None)
+
+
+def publication_issues(
+    conn: psycopg.Connection[Any], *, order_ids: list[str] | None, refund_ids: list[str] | None,
+) -> Iterator[HistoryIssue]:
+    """Check current publications only, after ops.publication_guard validated their accepted keys."""
+    with conn.cursor(row_factory=tuple_row) as cur:
+        # The first observation may have failed or been deferred. Require an
+        # intact observation by publication, never a successful first run.
+        # A trimmed replay can coexist with a padded legacy ID. Use the
+        # earliest matching observation across both spellings.
+        cur.execute("""
+            WITH current_versions AS (
+                SELECT 'order' AS kind, order_id AS id, updated_at, payload_hash, published_run_id
+                FROM stg.orders
+                WHERE %(orders)s::text[] IS NULL OR order_id = ANY(%(orders)s)
+                UNION ALL
+                SELECT 'refund', refund_id, updated_at, payload_hash, published_run_id FROM stg.refunds
+                WHERE %(refunds)s::text[] IS NULL OR refund_id = ANY(%(refunds)s)
+            )
+            SELECT DISTINCT ON (v.kind, v.id) v.kind, v.id, v.updated_at, v.published_run_id, v.payload_hash,
+                   p.started_at < m.applied_at AS legacy, r.first_seen_run_id, r.payload
+            FROM current_versions v
+            JOIN ops.pipeline_runs p ON p.run_id = v.published_run_id
+            LEFT JOIN raw.schema_migrations m ON m.version = 4
+            LEFT JOIN raw.records r ON r.source_type = v.kind AND btrim(r.source_id) = v.id
+                AND r.source_updated_at = v.updated_at AND r.payload_hash = v.payload_hash
+            ORDER BY v.kind, v.id, r.first_seen_run_id, r.id
+        """, {"orders": order_ids, "refunds": refund_ids})
+        for kind, key, stamp, run, digest, legacy, first, payload in cur:
+            if first is None:
+                code = "MISSING_RAW" if legacy is False else "UNVERIFIED_LEGACY"
+            elif first > run:
+                code = "RAW_AFTER_PUBLICATION"
+            elif canonical_payload_hash(payload) != digest:
+                code = "RAW_PAYLOAD_MISMATCH"
+            else:
+                continue
+            yield HistoryIssue(code, kind, key, stamp.astimezone(timezone.utc).isoformat(), run)
+
+        # A line is rewritten with its order, while the owner's first run
+        # survives replacement. Retired lines need not still be in staging.
+        cur.execute("""
+            SELECT i.item_id, o.updated_at, i.published_run_id,
+                   CASE WHEN i.published_run_id <> o.published_run_id THEN 'ITEM_RUN_MISMATCH'
+                        WHEN owner.item_id IS NULL THEN 'MISSING_ITEM_OWNER'
+                        WHEN owner.order_id <> i.order_id THEN 'ITEM_OWNER_MISMATCH'
+                        ELSE 'ITEM_OWNER_RUN_MISMATCH' END
+            FROM stg.order_items i
+            JOIN stg.orders o USING (order_id)
+            LEFT JOIN raw.item_owners owner USING (item_id)
+            LEFT JOIN ops.pipeline_runs p ON p.run_id = owner.first_known_run_id
+            WHERE (%(orders)s::text[] IS NULL OR i.order_id = ANY(%(orders)s))
+              AND (i.published_run_id <> o.published_run_id
+               OR owner.order_id IS DISTINCT FROM i.order_id
+               OR owner.first_known_run_id > i.published_run_id
+               OR p.status IS DISTINCT FROM 'success'
+               OR NOT EXISTS (
+                   SELECT FROM raw.accepted_versions a
+                   WHERE a.source_type = 'order' AND a.source_id = i.order_id
+                     AND a.published_run_id = owner.first_known_run_id
+               ))
+            ORDER BY i.item_id
+        """, {"orders": order_ids})
+        for key, stamp, run, code in cur:
+            yield HistoryIssue(code, "order_item", key, stamp.astimezone(timezone.utc).isoformat(), run)
 
 
 def check_history(

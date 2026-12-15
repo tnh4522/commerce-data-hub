@@ -146,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Recorded check_id={report['check_id']}")
         if report["history_note"]:
             print(report["history_note"])
+        if report["history_issue_count"] > len(report["history_issues"]):
+            print(f"History issues: {report['history_issue_count']} (showing {len(report['history_issues'])})")
         for issue in report["history_issues"]:
             if issue["code"] == "UNVERIFIED_LEGACY":
                 print(f"Unverified legacy {issue['source']} {issue['id']} at {issue['updated_at']}")
