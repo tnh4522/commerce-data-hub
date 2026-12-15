@@ -20,9 +20,47 @@ docker compose run --rm -T pipeline python -m commerce_hub check --require-curre
 | PASS | CURRENT | Phiên bản đủ điều kiện, tổng tiền và các mart khớp. Không có dòng chờ trong snapshot cung cấp. |
 | PASS | PENDING | Đúng tại checkpoint. Chạy lại `sync` khi mốc chốt vượt các thời điểm đang chờ. |
 | FAIL | DRIFT | Xem `differences`, `failed_checks` và `reconciliation_errors` trước khi đọc bù. |
+| FAIL | UNKNOWN | Khi có `publication_issue`, dừng ghi và xác minh điểm công bố theo hướng dẫn bên dưới. |
 | PASS | DRIFT | KPI hiện hành đúng nhưng lịch sử xung đột hoặc manifest sai. Tra `history_issues` và `reconciliation_errors`. |
 | PASS | UNKNOWN | KPI khớp nhưng thiếu quyền hoặc bằng chứng để xác minh lịch sử. |
 | UNKNOWN | UNKNOWN | Chưa đủ bằng chứng về toàn nguồn. Xem `scope` và các mục `SKIP`. Từng ID đã kiểm vẫn có thể báo lỗi. |
+
+### Xác minh điểm công bố trước khi đọc bù
+
+Sau khi lấy khóa ghi và khởi tạo schema, cả `sync` lẫn `sync --full` dùng [view kiểm tra điểm công bố](../sql/006_publication_guard.sql) trước khi tính cửa sổ. Lệnh `check` đọc cùng view trong giao dịch chỉ đọc, kể cả khi dùng `--sql-only`. [Dashboard vận hành](METABASE_HANDOFF.md) cũng lấy lượt công bố từ view này.
+
+Checkpoint phải trỏ tới lượt thành công có `run_id` lớn nhất và cùng `window_upper`. Hai lượt thành công có thể cùng biên trên. Một lượt lỗi mới hơn không làm mất hiệu lực lượt thành công trước. Nếu chưa có lần thành công, staging và lịch sử được chấp nhận đều rỗng và chưa có checkpoint, pipeline được phép nạp lần đầu, kể cả khi đã có raw của một lần thất bại.
+
+Với mỗi đơn và khoản hoàn trong staging, đối chiếu mã lượt, thời gian nguồn và hash với phiên bản được chấp nhận gần nhất của ID đó. `updated_at` phải **nhỏ hơn** biên trên của chính lượt ghi bản này. Phép kiểm dùng hash đã lưu, chưa xác minh từng cột thành phần của dòng hàng hay mọi bản raw cũ.
+
+| Mã trong `publication_issue.code` | Bằng chứng cần kiểm tra |
+|---|---|
+| `GUARD_UNAVAILABLE` | Chưa có view khi chạy check. Kiểm tra phiên bản schema trước khi tiếp tục. |
+| `MISSING_CHECKPOINT` | Đã có dữ liệu công bố hoặc lượt thành công nhưng mất checkpoint. |
+| `INVALID_RUN`, `STALE_RUN` | Lượt được trỏ tới không tồn tại, chưa thành công hoặc đã có lượt thành công mới hơn. |
+| `CUTOFF_MISMATCH` | So `checkpoint_upper` với `latest_upper`, kể cả khi mã lượt khớp. |
+| `STAGING_CUTOFF` | So `updated_at` với `published_upper` của lượt ghi dòng. Bằng biên trên cũng là lỗi. |
+| `STAGING_RUN`, `MISSING_VERSION` | Kiểm tra lượt ghi staging, trạng thái lượt và sự tồn tại của bản được chấp nhận. |
+| `STAGING_TIMESTAMP`, `STAGING_HASH` | Đối chiếu ID, thời gian và hash với lịch sử cùng nguồn, cùng phiên bản. |
+
+Khi lỗi, writer ghi một lượt thất bại với cửa sổ rỗng, mã `PUBLICATION_ERROR` và chẩn đoán trong `ops.quarantine` trước khi gọi API hoặc đọc CSV. Check vẫn chạy 14 kiểm định SQL, trả mã 1, để trống `run_id` và `window_upper`. Khi dùng `--record`, bằng chứng lỗi nằm trong `coverage.publication_issue` và không gắn với checkpoint nghi ngờ. View trả một lỗi mỗi lần, ưu tiên lỗi checkpoint.
+
+```sql
+SELECT run_id, window_upper, issue FROM ops.publication_guard;
+SELECT run_id, status, window_lower, window_upper, error_message
+FROM ops.pipeline_runs ORDER BY run_id DESC LIMIT 10;
+SELECT check_id, checked_at, coverage->'publication_issue' AS issue
+FROM ops.reconciliation_runs WHERE coverage->>'publication' = 'FAIL'
+ORDER BY check_id DESC LIMIT 10;
+```
+
+**Xử lý sự cố**
+
+1. Tạm dừng lịch ghi và giữ bản nguồn, log, checkpoint cùng các bảng lịch sử để điều tra. Không tự đặt lại checkpoint hay sửa giờ staging cho khớp.
+2. Đối chiếu với lượt thành công và [bộ sao lưu đã xác minh](RECOVERY.md). Phục hồi trên DB riêng, kiểm lại view và chạy `check --require-current --json` với bộ nguồn đúng thời điểm sao lưu. Nếu còn lỗi, giữ dừng ghi.
+3. Sau khi xác nhận điểm công bố, đối chiếu nguồn mới, đọc bù bằng `sync --full` nếu cần và chạy lại `check --require-current --record --json`. Kiểm tra cả KPI và ID trên dashboard trước khi mở lại lịch. Trong fixture, bản sửa tăng 100 cent phải đưa doanh số từ 4.200 lên 4.300 cent đúng một lần. Lượt kế tiếp có `new_raw=0`.
+
+**Nâng cấp và hoàn tác.** Sao lưu trước. Trên DB đã có migration 004 và 005, có thể áp dụng riêng `sql/006_publication_guard.sql` bằng chủ schema trong giao dịch để kiểm tra trước khi đồng bộ. Script tạo lại view và quyền đọc, không sửa dữ liệu. Lệnh `sync` cũng cài view khi khởi tạo schema. Cập nhật thẻ Metabase bằng image cùng phiên bản. Khi cần quay lại, giữ dừng ghi trên DB nghi ngờ, khôi phục image và định nghĩa thẻ trước mốc 17. Có thể giữ view bổ sung. Chỉ chạy lại sau khi xác minh checkpoint độc lập.
 
 ### Lịch sử công bố
 

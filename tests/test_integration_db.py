@@ -304,6 +304,7 @@ class DatabaseIntegrationTests(unittest.TestCase):
         self.assertEqual(report["coverage"]["manifest.json"], "PASS")
         self.assertEqual(report["db_totals"]["net_sales_cents"], 86270000)
         self.assertEqual(report["history_issues"][0]["published_run_id"], result.run_id)
+        self.assertIsNone(report["publication_issue"])
         self.assertEqual(report["history_issues"][0]["updated_at"], "2026-09-11T14:20:26+00:00")
         with psycopg.connect(self.db_url) as conn:
             self.assertEqual(conn.execute(
@@ -521,6 +522,175 @@ class DatabaseIntegrationTests(unittest.TestCase):
                 """
             ).fetchone()
             self.assertEqual(latest, ("failed", True, code))
+
+    def _assert_invalid_publication(self, reason: str, oid: str | None = None) -> None:
+        before = self._published_state()
+        code, output = self._check_cli("--require-current", "--record", "--json")
+        report = json.loads(output)
+        self.assertEqual(code, 1)
+        self.assertEqual((report["run_id"], report["window_upper"]), (None, None))
+        self.assertEqual((report["checkpoint_status"], report["snapshot_status"]), ("FAIL", "UNKNOWN"))
+        self.assertEqual(report["coverage"]["SQL"], "PASS")
+        self.assertEqual(report["coverage"]["publication"], "FAIL")
+        self.assertEqual(report["publication_issue"]["code"], reason)
+        with psycopg.connect(self.db_url, row_factory=dict_row) as conn:
+            audit = conn.execute(
+                "SELECT * FROM ops.reconciliation_runs WHERE check_id=%s", (report["check_id"],)
+            ).fetchone()
+            self.assertIsNone(audit["run_id"])
+            self.assertEqual(audit["coverage"]["publication_issue"], report["publication_issue"])
+            row = conn.execute((DASHBOARD_DIR / "05_data_operations_runs.sql").read_text(encoding="utf-8")).fetchone()
+            self.assertEqual(row["publication_error"], reason)
+            for key in ("published_run_id", "published_upper", "check_id", "snapshot_status"):
+                self.assertIsNone(row[key])
+            failure = conn.execute(
+                """SELECT * FROM ops.quarantine JOIN ops.pipeline_runs USING (run_id)
+                   ORDER BY run_id DESC LIMIT 1"""
+            ).fetchone()
+            self.assertEqual(failure["window_lower"], failure["window_upper"])
+            self.assertIn(reason, failure["error_message"])
+            if oid:
+                self.assertEqual(failure["source_id"], oid)
+                self.assertEqual(report["publication_issue"]["source_id"], oid)
+                self.assertIn("published_upper", report["publication_issue"])
+        self.assertEqual(self._published_state(), before)
+
+    def test_checkpoint_must_reference_latest_success_even_at_same_cutoff(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
+            self.assertEqual(run_check(self.db_url)["run_id"], second.run_id)
+            for run_id, reason in ((first.run_id, "STALE_RUN"), (second.run_id + 1, "INVALID_RUN"),
+                                   (None, "INVALID_RUN")):
+                with psycopg.connect(self.db_url) as conn:
+                    conn.execute("UPDATE ops.checkpoints SET run_id = %s", (run_id,))
+                self._assert_failed_sync(api, "PUBLICATION_ERROR")
+                self._assert_invalid_publication(reason)
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute("DELETE FROM ops.checkpoints")
+            self._assert_failed_sync(api, "PUBLICATION_ERROR", full=True)
+            self._assert_invalid_publication("MISSING_CHECKPOINT")
+
+    def test_guard_upgrade_rollback_and_empty_retry(self) -> None:
+        with psycopg.connect(self.db_url) as conn:
+            init_schema(conn)
+            self.assertEqual(conn.execute("SELECT * FROM ops.publication_guard").fetchone(), (None, None, None))
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            self._assert_failed_sync(api, "VALIDATION_ERROR", refunds_csv_path=SCENARIOS_DIR / "over_refund.csv")
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        self.assertEqual(first.orders_published, 3)
+        before = self._published_state()
+        # Simulate the preceding release on a populated test database.
+        ddl = (ROOT_DIR / "sql/006_publication_guard.sql").read_text(encoding="utf-8")
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("DROP VIEW ops.publication_guard")
+            conn.commit()
+            conn.execute(ddl)
+            conn.rollback()
+            report = run_check(self.db_url, data_dir=self.tmp_dir)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["publication_issue"]["code"], "GUARD_UNAVAILABLE")
+            self.assertIsNone(conn.execute("SELECT to_regclass('ops.publication_guard')").fetchone()[0])
+            conn.execute(ddl)
+            conn.execute(ddl)
+        report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+        self.assertTrue(report["passed"], report["reconciliation_errors"])
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 4200)
+        self.assertEqual(before, self._published_state())
+
+    def test_checkpoint_skew_blocks_skipped_correction_until_restored(self) -> None:
+        path = self.tmp_dir / "orders.json"
+        with _ApiServerContext(path) as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+        good = self._published_state()
+        run_check(self.db_url, data_dir=self.tmp_dir, record=True)
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        orders[1].update(total_cents=1100, updated_at=NEXT_TIME.isoformat())
+        orders[1]["items"][0]["unit_price_cents"] = 1100
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("UPDATE ops.checkpoints SET last_successful_upper = %s", (BASE_TIME.replace(day=9),))
+        cutoff = BASE_TIME.replace(day=10)
+        with _ApiServerContext(path) as api:
+            for full in (False, True):
+                with patch.object(OrdersApiClient, "fetch_orders") as fetch:
+                    self._assert_failed_sync(api, "PUBLICATION_ERROR", full=full, upper_override=cutoff)
+                    fetch.assert_not_called()
+            self._assert_invalid_publication("CUTOFF_MISMATCH")
+            with psycopg.connect(self.db_url) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM raw.records").fetchone(), (4,))
+                conn.execute("UPDATE ops.checkpoints SET last_successful_upper = %s", (first.window_upper,))
+            self.assertEqual(self._published_state(), good)
+            fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=cutoff)
+            self.assertEqual((fixed.orders_published, fixed.new_raw_versions), (1, 1))
+            replay = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=cutoff)
+            self.assertEqual((replay.orders_published, replay.new_raw_versions), (0, 0))
+        report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+        self.assertTrue(report["passed"], report["reconciliation_errors"])
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 4300)
+
+    def test_staging_time_and_hash_must_match_the_publishing_run(self) -> None:
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            for table, key, oid in (("orders", "order_id", "ORD000002"), ("refunds", "refund_id", "REF000001")):
+                with psycopg.connect(self.db_url) as conn:
+                    original = conn.execute(
+                        f"SELECT updated_at, payload_hash FROM stg.{table} WHERE {key}=%s", (oid,)
+                    ).fetchone()
+                for stamp, digest, reason in (
+                    (BASE_TIME.replace(day=30), original[1], "STAGING_CUTOFF"),
+                    (BASE_TIME, original[1], "STAGING_CUTOFF"),
+                    (BASE_TIME.replace(day=4), original[1], "STAGING_TIMESTAMP"),
+                    (original[0], "changed", "STAGING_HASH"),
+                ):
+                    with self.subTest(table=table, reason=reason, stamp=stamp):
+                        update = f"UPDATE stg.{table} SET updated_at=%s, payload_hash=%s WHERE {key}=%s"
+                        with psycopg.connect(self.db_url) as conn:
+                            conn.execute(update, (stamp, digest, oid))
+                        self.assertFalse(run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)["passed"])
+                        for full in (False, True):
+                            self._assert_failed_sync(api, "PUBLICATION_ERROR", full=full)
+                        self._assert_invalid_publication(reason, oid)
+                        with psycopg.connect(self.db_url) as conn:
+                            conn.execute(update, (*original, oid))
+
+        # After restoring the known good timestamps, full replay can see the newer correction.
+        path = self.tmp_dir / "orders.json"
+        orders = json.loads(path.read_text(encoding="utf-8"))
+        orders[1].update(total_cents=1100, updated_at="2026-10-05T04:00:00Z")
+        orders[1]["items"][0]["unit_price_cents"] = 1100
+        path.write_text(json.dumps(orders), encoding="utf-8")
+        with _ApiServerContext(path) as api:
+            fixed = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
+            replay = run_sync(self.db_url, api.base_url, self.tmp_dir, full=True, upper_override=NEXT_TIME)
+        self.assertEqual((fixed.orders_published, fixed.new_raw_versions), (1, 1))
+        self.assertEqual((replay.orders_published, replay.new_raw_versions), (0, 0))
+        report = run_check(self.db_url, data_dir=self.tmp_dir, require_current=True)
+        self.assertTrue(report["passed"], report["reconciliation_errors"])
+        self.assertEqual(report["db_totals"]["net_sales_cents"], 4300)
+
+    def test_stale_staging_replay_and_missing_accepted_version_are_blocked(self) -> None:
+        refunds = self.tmp_dir / "refunds.csv"
+        with _ApiServerContext(self.tmp_dir / "orders.json") as api:
+            first = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=BASE_TIME)
+            refunds.write_text(refunds.read_text(encoding="utf-8").replace("05:05:00Z", "05:06:00Z"),
+                               encoding="utf-8")
+            second = run_sync(self.db_url, api.base_url, self.tmp_dir, upper_override=NEXT_TIME)
+            self.assertEqual(second.refunds_published, 1)
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute("""
+                    UPDATE stg.refunds SET (updated_at, payload_hash, published_run_id) =
+                      (SELECT source_updated_at, payload_hash, published_run_id FROM raw.accepted_versions
+                       WHERE source_type='refund' AND published_run_id=%s)
+                """, (first.run_id,))
+            self._assert_failed_sync(api, "PUBLICATION_ERROR")
+            self._assert_invalid_publication("STAGING_RUN", "REF000001")
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute("DELETE FROM raw.accepted_versions WHERE source_type='refund'")
+            self._assert_failed_sync(api, "PUBLICATION_ERROR")
+            self._assert_invalid_publication("MISSING_VERSION", "REF000001")
 
     def test_reject_regressed_window_even_on_full_sync(self) -> None:
         with _ApiServerContext(self.tmp_dir / "orders.json") as api:

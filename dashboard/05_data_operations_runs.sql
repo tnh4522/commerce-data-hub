@@ -33,7 +33,8 @@ SELECT
     qc.checks_failed,
     COALESCE(qc.check_result, CASE WHEN pr.status = 'success' THEN 'No evidence' ELSE 'Not run' END) AS check_result,
     published.window_lower AS published_lower,
-    cp.last_successful_upper AS published_upper,
+    cp.window_upper AS published_upper,
+    cp.issue->>'code' AS publication_error,
     FLOOR(EXTRACT(EPOCH FROM (statement_timestamp() - published.finished_at)))::bigint AS age_seconds,
     COALESCE(publication_qc.check_result, 'No evidence') AS published_checks,
     published.refunds_pending AS pending_at_sync,
@@ -54,14 +55,14 @@ SELECT
     pr.new_raw_versions,
     pr.error_message
 FROM ops.pipeline_runs pr
-LEFT JOIN ops.checkpoints cp ON cp.source_name = 'commerce_hub'
-LEFT JOIN ops.pipeline_runs published ON published.run_id = cp.run_id AND published.status = 'success'
+CROSS JOIN ops.publication_guard cp
+LEFT JOIN ops.pipeline_runs published ON published.run_id = cp.run_id
 LEFT JOIN qc_agg publication_qc ON publication_qc.run_id = published.run_id
 -- Do not let a check of another publication (even at the same cutoff) mask this one.
 LEFT JOIN LATERAL (
     SELECT a.*
     FROM ops.reconciliation_runs a
-    WHERE a.run_id = published.run_id AND a.window_upper = cp.last_successful_upper
+    WHERE a.run_id = published.run_id AND a.window_upper = cp.window_upper
     ORDER BY a.checked_at DESC, a.check_id DESC
     LIMIT 1
 ) audit ON true
